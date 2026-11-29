@@ -1,26 +1,3340 @@
--- Obfuscated 
+--[[
+    Donation Bot
+    Run it once. It saves itself to your executor workspace as DonationBot.lua
+    and re-runs + auto-starts after every server hop (needs writefile and queue_on_teleport).
+
+    OWNER COMMANDS (group owner of #ZAAHDEV only)
+    - Every copy of the script tags its chat messages with an invisible signature.
+    - The group owner's copy detects who else is running the script AND is in the group.
+    - The owner gets a private panel (the crown button) with prank commands:
+        Scan, Fake Ban, Fake Kick, Ban ALL, Clear, Preview.
+    - The fake ban / kick is only a prank screen shown on the other script user's client.
+      It does NOT ban or kick anyone, and it has a dismiss button + auto closes.
+    - Other users cannot use these commands. Commands are only obeyed when they come from the group owner.
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TextChatService = game:GetService("TextChatService")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local CoreGui = game:GetService("CoreGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local SoundService = game:GetService("SoundService")
+local VirtualUser = game:GetService("VirtualUser")
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+local plr = Players.LocalPlayer
+while not plr do
+    task.wait()
+    plr = Players.LocalPlayer
+end
+local rng = Random.new()
+
+local SCRIPT_FILE = "DonationBot.lua"
+local OFF_FILE = "DonationBot_Off"
+local SETTINGS_FILE = "DonationBot_Settings.json"
+local VISITED_FILE = "DonationBot_Servers.json"
+local MUSIC_ID = 1845341094
+
+local CONFIG = {
+    ScriptURL = "",
+    FrontDistance = 3,
+    TPBurst = 30,
+    WaitAfterAsk = 10,
+    PremiumFirst = true,
+    PremiumOnly = false,
+    AutoHop = true,
+    MinPlayers = 4,
+    FollowUp = false,
+    Noclip = true,
+    AntiSit = true,
+    BlackScreen = true,
+    Disable3D = false,
+    AlertSound = true,
+    AlertVolume = 10,
+    RobuxRain = true,
+    Scene = true,
+    BeepVolume = 2,
+    TTS = true,
+    VoiceNum = 10,
+    Mode = 1,
+    HeadlessOnLoad = true,
+    LeadMs = 0,
+    AutoStart = true,
+    Music = true,
+    MusicVolume = 3,
+    GroupAsk = true,
+    GroupTags = true,
+    OwnerPranks = true,
+}
+
+local TOOL_KEYWORDS = {
+    "donation", "donate", "donating", "dono", "donor", "tip jar", "tipjar", "tip_jar",
+    "tip", "tips", "tipping", "jar", "gratuity", "support", "contribute",
+    "robux jar", "give", "charity", "fund", "booth", "sign",
+}
+
+local function loadSettings()
+    if not (isfile and readfile and isfile(SETTINGS_FILE)) then return end
+    pcall(function()
+        local data = HttpService:JSONDecode(readfile(SETTINGS_FILE))
+        for k, v in pairs(data) do
+            if CONFIG[k] ~= nil and type(CONFIG[k]) == type(v) and k ~= "ScriptURL" then
+                CONFIG[k] = v
+            end
+        end
+    end)
+end
+
+local function saveSettings()
+    if not writefile then return end
+    pcall(function() writefile(SETTINGS_FILE, HttpService:JSONEncode(CONFIG)) end)
+end
+
+loadSettings()
+
+if getgenv and getgenv().DonationBot then
+    pcall(function() getgenv().DonationBot:Destroy() end)
+end
+
+local S = {
+    running = false,
+    alive = true,
+    lockTarget = nil,
+    visited = {},
+    asked = 0,
+    donations = 0,
+    raised = 0,
+    pending = nil,
+    lastDonation = -100,
+    noCharRetries = 0,
+    hopping = false,
+    started = os.clock(),
+    totalBase = 0,
+    history = {},
+    gameStat = nil,
+}
+
+local connections = {}
+local function track(c) table.insert(connections, c) return c end
+
+local STATS_FILE = "DonationBot_Stats.json"
+
+local function saveStats()
+    if not writefile then return end
+    pcall(function()
+        writefile(STATS_FILE, HttpService:JSONEncode({
+            asked = S.asked,
+            donations = S.donations,
+            raised = S.raised,
+            seconds = S.totalBase + (os.clock() - S.started),
+            history = S.history,
+        }))
+    end)
+end
+
+local function loadStats()
+    if not (isfile and readfile and isfile(STATS_FILE)) then return end
+    pcall(function()
+        local data = HttpService:JSONDecode(readfile(STATS_FILE))
+        S.asked = tonumber(data.asked) or 0
+        S.donations = tonumber(data.donations) or 0
+        S.raised = tonumber(data.raised) or 0
+        S.totalBase = tonumber(data.seconds) or 0
+        if type(data.history) == "table" then S.history = data.history end
+    end)
+end
+
+loadStats()
+
+----------------------------------------------------------------------
+-- Invisible chat signature + owner command encoding (zero width chars)
+----------------------------------------------------------------------
+local ZD = utf8.char(0x2060) -- delimiter
+local Z0 = utf8.char(0x200C) -- bit 0
+local Z1 = utf8.char(0x200D) -- bit 1
+
+local function encodeZW(str)
+    local out = {ZD}
+    for i = 1, #str do
+        local b = str:byte(i)
+        for bit = 7, 0, -1 do
+            out[#out + 1] = (bit32.band(bit32.rshift(b, bit), 1) == 1) and Z1 or Z0
+        end
+    end
+    out[#out + 1] = ZD
+    return table.concat(out)
+end
+
+local function decodeZW(text)
+    if type(text) ~= "string" then return nil end
+    local a = text:find(ZD, 1, true)
+    if not a then return nil end
+    local b = text:find(ZD, a + #ZD, true)
+    if not b then return nil end
+    local inner = text:sub(a + #ZD, b - 1)
+    local bits, chars = {}, {}
+    for _, cp in utf8.codes(inner) do
+        if cp == 0x200C then bits[#bits + 1] = 0
+        elseif cp == 0x200D then bits[#bits + 1] = 1
+        else return nil end
+    end
+    if #bits == 0 or #bits % 8 ~= 0 then return nil end
+    for i = 1, #bits, 8 do
+        local v = 0
+        for j = 0, 7 do v = v * 2 + bits[i + j] end
+        chars[#chars + 1] = string.char(v)
+    end
+    return table.concat(chars)
+end
+
+local function stripZW(s)
+    s = tostring(s)
+    return (s:gsub(ZD, ""):gsub(Z0, ""):gsub(Z1, ""))
+end
+
+local SIG = encodeZW("DB")
+local SIGLEN = utf8.len(SIG) or 18
+
+local function isCommandText(text)
+    local p = decodeZW(text)
+    return p ~= nil and p:sub(1, 2) == "C,"
+end
+
+----------------------------------------------------------------------
+-- UI hooks (filled in later)
+----------------------------------------------------------------------
+local setStatus = function() end
+local setTarget = function() end
+local statsRefresh = function() end
+local logLine = function() end
+local gameRaisedRefresh = function() end
+local celebrateHook = function() end
+local bannerHook = function() end
+local sceneSay = function() end
+local announceLocal = function() end
+local ownerOnMessage = function() end
+
+----------------------------------------------------------------------
+-- Message generator (varied so it does not read like a bot)
+----------------------------------------------------------------------
+local function pick(list) return list[rng:NextInteger(1, #list)] end
+
+local GREET = {"hey", "hi", "hello", "yo", "heyy", "hiii", "hey there", "hi there", "sup", "helloo", "heya"}
+
+local ASKS = {
+    "could you spare a few robux?",
+    "any robux would help me out a lot",
+    "would you mind donating a little?",
+    "i'm trying to hit my goal, could you help?",
+    "even 1 robux means a lot to me",
+    "would you consider donating some robux?",
+    "got any robux to spare?",
+    "a small donation would make my day",
+    "i'd really appreciate any donation",
+    "can you help me out with some robux?",
+    "donating would help me so much",
+    "wanna help me reach my goal?",
+    "mind tossing me a few robux?",
+    "if you can spare anything i'd be super thankful",
+    "every robux gets me closer to my goal",
+    "would you be able to donate a bit?",
+    "i'm saving up, any amount helps",
+    "could you help me out with a tiny donation?",
+}
+
+local CLOSERS = {
+    "thank you!", "thanks :)", "ty!", "appreciate it", "thank you so much", "thanks a ton",
+    "no pressure tho", "anything helps", ":)", "thanks in advance!",
+}
+
+local SHORT = {
+    "robux pls? 🥺", "donations appreciated!", "dono pls :)", "tip jar's open 🙏",
+    "any robux helps!", "pls donate 🥺", "robux donations welcome!", "tips appreciated ❤️",
+    "small dono = big smile", "trying to hit my goal, help appreciated!",
+    "every robux counts!", "donos are so appreciated :)", "anyone feeling generous?",
+}
+
+local FULL = {
+    "hi {name}! would you be willing to donate a few robux?",
+    "hey {name}, got any robux to spare? anything helps!",
+    "hope your day is going well! a donation would make mine better",
+    "saving up for something, every single robux counts!",
+    "if you feel generous today, a robux donation would be amazing",
+    "i'm so close to my goal, could you help me out?",
+    "your donation would mean the world to me",
+    "kind people like you make this game great, any donation helps!",
+    "small donations add up, thank you for considering!",
+    "working towards my goal, any help is appreciated :)",
+    "hello {name}! a robux donation would be amazing, thanks!",
+    "got a tip jar going, any robux helps {name}!",
+    "if you like my vibe a small tip would be awesome",
+    "would you like to make someone's day with a donation?",
+    "trying to get some robux today, would you help me out?",
+    "just a little robux would help me so much",
+}
+
+local FOLLOWUPS = {
+    "no pressure at all :)", "even a single robux helps!", "thanks for stopping by either way!",
+    "every bit counts, thank you!", "still appreciate you being here!",
+}
+
+local THANKS = {
+    "thank you so much {name}!",
+    "omg thank you {name}, you're the best!",
+    "thank you for the donation {name}, truly appreciated!",
+    "wow thank you so much {name}!!",
+    "ty ty ty {name}, that was so kind of you",
+    "thank you {name}! you made my day",
+    "i really appreciate that {name}, thank you!",
+    "you're so generous {name}, thank you!",
+    "thanks a lot {name}!",
+    "thank you thank you {name}, much love!",
+    "that was so kind {name}, thank you",
+    "bless you {name}, thank you!",
+    "you're amazing {name}, thank you!",
+    "thank you for supporting me {name}!",
+    "thanks {name}, have a wonderful day!",
+}
+
+local THANKS_AMOUNT = {
+    "thank you for the {amount} robux {name}!!",
+    "omg {amount} robux?? thank you {name}!",
+    "{name} you're amazing, thanks for the {amount}!",
+    "wow {amount} robux, thank you so much {name}",
+    "thank you {name}, {amount} robux means a lot!",
+}
+
+local MODES = {
+    {name = "Mixed"},
+    {
+        name = "Casual", casual = true,
+        asks = {
+            "hey {name} got any robux to spare? no worries if not",
+            "ngl any robux would help me out rn",
+            "yo, mind donating a few robux? thanks either way",
+            "hey! saving up for something, any donation helps",
+            "tbh even 1 robux helps lol",
+            "hi {name}, would u be down to donate a little?",
+            "pls donate if u can, i'd really appreciate it",
+            "anyone got some spare robux? trying to hit my goal",
+            "hey could u help me out with some robux? ty",
+            "lowkey trying to hit my goal today, any help is appreciated",
+            "sorry to bug u but could u spare some robux?",
+            "hey hey, tip jar's open if u feel like it",
+            "rn i'm just trying to get a few more robux, any amount helps",
+            "fr any donation makes my day",
+            "yo {name} wanna help me reach my goal?",
+            "no pressure but a few robux would be so helpful",
+        },
+        thanks = {
+            "thank u so much {name}!!",
+            "ty ty {name}, appreciate u fr",
+            "yooo thanks {name}, that was so nice of u",
+            "omg thank u {name}, u made my day",
+            "appreciate it {name}, seriously",
+            "thanks a ton {name}!!",
+        },
+    },
+    {
+        name = "Polite",
+        asks = {
+            "Hello {name}, would you be willing to donate a few Robux? Any amount is appreciated.",
+            "Hi there! If you have any Robux to spare, a donation would mean a lot to me.",
+            "Excuse me {name}, would you consider supporting me with a small donation?",
+            "Hello! I'm working toward a goal and would be grateful for any donation.",
+            "Hi {name}, I hope you're having a great day. Would you like to make a donation?",
+            "Any donation, big or small, would be sincerely appreciated. Thank you!",
+            "Good day {name}! Would you be able to spare a little Robux?",
+            "I'd be very thankful for any Robux donation. Thank you for your time!",
+        },
+        thanks = {
+            "Thank you so much for your generosity, {name}!",
+            "I truly appreciate your donation, {name}. Thank you!",
+            "That was very kind of you {name}, thank you so much.",
+            "Thank you {name}, you've made my day!",
+            "Your support means a lot, thank you {name}!",
+        },
+    },
+    {
+        name = "Hype",
+        asks = {
+            "HEY {name}!! any robux would be AMAZING!!",
+            "yooo {name}, help me hit my goal!! every robux counts!!",
+            "let's gooo, donations welcome!! thank you!!",
+            "who's feeling generous?? i'd love a donation!!",
+            "{name}!! wanna be my hero today?? robux donations open!!",
+            "ayo, small donos = HUGE smiles!!",
+            "come on {name}, help me out with some robux!! thank you!!",
+            "donation time!! any amount helps!!",
+        },
+        thanks = {
+            "YOOO THANK YOU {name}!!!",
+            "LET'S GOOO, thank you so much {name}!!",
+            "{name} you're a LEGEND, thank you!!",
+            "WOOO thank you {name}!! you're amazing!!",
+            "BIG thanks {name}!! you rock!!",
+        },
+    },
+    {
+        name = "Funny",
+        asks = {
+            "my wallet is lighter than air, help a friend out {name}?",
+            "donate a robux and i'll say thank you with extra enthusiasm",
+            "i accept robux, good vibes and compliments, in that order",
+            "tip jar is open, the jar is very empty and a bit sad",
+            "friendly reminder that robux makes me 12% happier",
+            "give robux, receive a heartfelt thank you in chat",
+            "i'm not asking much, just all your robux. kidding, any amount helps!",
+            "my goal is robux, my method is asking nicely. hi {name}!",
+        },
+        thanks = {
+            "{name} just made my wallet smile, thank you!",
+            "{name} is officially my favorite person right now, thanks!",
+            "robux received, happiness level maxed, thank you {name}!",
+            "thank you {name}, i'd hug you if i could!",
+            "legend behavior from {name}, thank you!",
+        },
+    },
+    {
+        name = "Short", casual = true,
+        asks = {
+            "robux pls?", "dono?", "any robux helps", "tips appreciated",
+            "help me hit my goal?", "spare robux?", "donations welcome",
+            "{name} any robux?", "small dono pls", "robux? thanks",
+        },
+        thanks = {
+            "ty {name}!", "thanks {name}!", "appreciate it {name}", "thank you!",
+            "ty so much {name}", "thanks a ton!",
+        },
+    },
+}
+
+local recent = {}
+local function remember(m)
+    table.insert(recent, m:lower())
+    if #recent > 16 then table.remove(recent, 1) end
+end
+local function wasRecent(m)
+    return table.find(recent, m:lower()) ~= nil
+end
+
+local function firstName(p)
+    if not p then return "friend" end
+    local n = p.DisplayName:match("^(%S+)") or p.DisplayName
+    if #n > 14 or #n < 2 then n = p.Name end
+    return n
+end
+
+local function variation(msg)
+    if rng:NextNumber() < 0.28 then msg = msg:gsub("[%.!]+$", "") end
+    if rng:NextNumber() < 0.18 then msg = msg:gsub("please", "pls") end
+    if rng:NextNumber() < 0.15 then msg = msg:gsub("thank you", "thanks") end
+    if rng:NextNumber() < 0.10 then msg = msg:gsub("%f[%a]you%f[%A]", "u") end
+    if rng:NextNumber() < 0.20 then msg = msg:sub(1, 1):upper() .. msg:sub(2) end
+    return msg
+end
+
+local function fill(msg, p, amount)
+    msg = msg:gsub("{name}", firstName(p))
+    msg = msg:gsub("{amount}", tostring(amount or ""))
+    return msg
+end
+
+local function modeMessage(list, casual, p, amount)
+    for _ = 1, 10 do
+        local msg = fill(pick(list), p, amount)
+        if casual then msg = variation(msg) end
+        if not wasRecent(msg) then
+            remember(msg)
+            return msg
+        end
+    end
+    return fill(pick(list), p, amount)
+end
+
+local function buildAskBase(p)
+    local mode = MODES[CONFIG.Mode] or MODES[1]
+    if mode.asks then return modeMessage(mode.asks, mode.casual, p) end
+    for _ = 1, 10 do
+        local style = rng:NextInteger(1, 5)
+        local msg
+        if style == 1 then
+            msg = pick(FULL)
+        elseif style == 2 then
+            msg = pick(SHORT)
+        elseif style == 3 then
+            local nm = rng:NextNumber() < 0.45 and (" " .. firstName(p)) or ""
+            msg = pick(GREET) .. nm .. ", " .. pick(ASKS)
+        elseif style == 4 then
+            msg = pick(ASKS) .. " " .. pick(CLOSERS)
+        else
+            msg = pick(GREET) .. ", " .. pick(ASKS)
+        end
+        msg = variation(fill(msg, p))
+        if not wasRecent(msg) then
+            remember(msg)
+            return msg
+        end
+    end
+    return variation(fill(pick(FULL), p))
+end
+
+local GROUP_ID = 1008755030
+
+local GRP = {
+    id = GROUP_ID,
+    name = "#ZAAHDEV",
+    url = "https://www.roblox.com/groups/" .. GROUP_ID,
+    BADGE = utf8.char(0xE000),
+    ZW = utf8.char(0x200B),
+    inKeystone = false,
+    info = nil,
+    ownerId = nil,
+    tags = {},
+    conns = {},
+    ver = {},
+    anim = {},
+    hum = {},
+    chatLabels = {},
+    boardLabels = {},
+    folder = nil,
+    lastText = 0,
+    promptShown = false,
+    asks = {
+        "also, could you join my Roblox Community Group %s?",
+        "also, would you mind joining my Roblox group %s?",
+        "can you also join my Roblox Community Group %s? thank you!",
+        "it'd also mean a lot if you joined my Roblox group %s",
+        "could you do me a favor and join my Roblox Community Group %s?",
+        "also, would you join my Roblox Community Group %s? thanks!",
+        "one more thing, can you join my Roblox group %s?",
+        "p.s. could you join my Roblox Community Group %s?",
+    },
+}
+
+---------------------------------------------------------------- helpers
+function GRP.esc(s)
+    return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+end
+
+function GRP.trim(s)
+    return (s:gsub(GRP.BADGE, ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+function GRP.phase()
+    return (os.clock() * 0.22) % 1
+end
+
+-- animated gradient as rich text (chat / leaderboard)
+function GRP.gradText(str, phase)
+    local out, n = {}, #str
+    for i = 1, n do
+        local ch = str:sub(i, i)
+        if ch == " " then
+            out[#out + 1] = " "
+        else
+            local c = Color3.fromHSV((phase + (i - 1) / math.max(n, 1) * 0.5) % 1, 0.62, 1)
+            out[#out + 1] = '<font color="#' .. c:ToHex() .. '">' .. ch .. "</font>"
+        end
+    end
+    return table.concat(out)
+end
+
+function GRP.chatTag(phase)
+    return GRP.ZW .. GRP.gradText("[SCRIPT OWNER]", phase) .. GRP.ZW
+end
+
+-- animated gradient as a ColorSequence (UIGradient)
+function GRP.seq(phase, vivid)
+    local kp = {}
+    for i = 0, 4 do
+        local t = i / 4
+        local h
+        if vivid then
+            h = (phase + t * 0.5) % 1
+        else
+            h = 0.56 + 0.2 * (0.5 + 0.5 * math.sin((phase + t * 0.5) * math.pi * 2))
+        end
+        kp[#kp + 1] = ColorSequenceKeypoint.new(t, Color3.fromHSV(h, vivid and 0.65 or 0.55, 1))
+    end
+    return ColorSequence.new(kp)
+end
+
+function GRP.loadInfo()
+    if GRP.info then return GRP.info end
+    local ok, info = pcall(function() return game:GetService("GroupService"):GetGroupInfoAsync(GRP.id) end)
+    if ok and info then
+        GRP.info = info
+        GRP.ownerId = type(info.Owner) == "table" and info.Owner.Id or nil
+        return info
+    end
+    return nil
+end
+
+function GRP.playerData(p)
+    local okIn, inG = pcall(function() return p:IsInGroup(GRP.id) end)
+    if not (okIn and inG) then return nil end
+    local role = "Member"
+    local okR, r = pcall(function() return p:GetRoleInGroup(GRP.id) end)
+    if okR and type(r) == "string" and r ~= "" and r ~= "Guest" then role = r end
+    return {role = role, owner = (GRP.ownerId ~= nil and GRP.ownerId == p.UserId)}
+end
+
+function GRP.legPart(c)
+    if not c then return nil end
+    return c:FindFirstChild("LeftLowerLeg") or c:FindFirstChild("Left Leg")
+        or c:FindFirstChild("LeftFoot") or c:FindFirstChild("LeftUpperLeg")
+end
+
+---------------------------------------------------------------- humanoid name
+function GRP.restoreHumanoid(p)
+    local h = GRP.hum[p]
+    if h then
+        pcall(function() h.conn:Disconnect() end)
+        pcall(function() h.hum.DisplayName = p.DisplayName end)
+        GRP.hum[p] = nil
+    end
+end
+
+function GRP.applyHumanoid(p, c)
+    if not c then return end
+    task.spawn(function()
+        local hum = c:FindFirstChildOfClass("Humanoid") or c:WaitForChild("Humanoid", 10)
+        if not hum or not S.alive then return end
+        local old = GRP.hum[p]
+        if old then pcall(function() old.conn:Disconnect() end) end
+        local want = "[SCRIPT OWNER] " .. p.DisplayName .. " " .. GRP.BADGE
+        local function set()
+            if CONFIG.GroupTags and hum.DisplayName ~= want then hum.DisplayName = want end
+        end
+        set()
+        GRP.hum[p] = {hum = hum, conn = hum:GetPropertyChangedSignal("DisplayName"):Connect(set)}
+    end)
+end
+
+---------------------------------------------------------------- leg tag
+function GRP.clearTag(p)
+    local t = GRP.tags[p]
+    if t then pcall(function() t:Destroy() end) end
+    GRP.tags[p] = nil
+    GRP.anim[p] = nil
+    local c = GRP.conns[p]
+    if c then pcall(function() c:Disconnect() end) end
+    GRP.conns[p] = nil
+    GRP.restoreHumanoid(p)
+end
+
+function GRP.build(p, data)
+    local owner = data.owner
+    local accent = owner and Color3.fromRGB(255, 200, 70) or Color3.fromRGB(120, 140, 255)
+
+    -- world-sized (studs) so it shrinks with distance like a real object
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "GroupTag_" .. p.Name
+    bb.Size = UDim2.fromScale(5.6, 1.5)
+    bb.SizeOffset = Vector2.new(0.56, 0)
+    bb.StudsOffset = Vector3.new(0.7, 0, 0)
+    bb.AlwaysOnTop = true
+    bb.MaxDistance = 250
+    bb.LightInfluence = 0
+    bb.ResetOnSpawn = false
+
+    local card = Instance.new("CanvasGroup")
+    card.Size = UDim2.fromScale(1, 1)
+    card.BackgroundColor3 = Color3.new(1, 1, 1)
+    card.BorderSizePixel = 0
+    card.GroupTransparency = 1
+    card.Parent = bb
+    Instance.new("UICorner", card).CornerRadius = UDim.new(0.24, 0)
+    local border = Instance.new("UIGradient", card)
+    border.Rotation = 20
+    border.Color = GRP.seq(0, owner)
+
+    local inner = Instance.new("Frame")
+    inner.Position = UDim2.fromScale(0.008, 0.03)
+    inner.Size = UDim2.fromScale(0.984, 0.94)
+    inner.BackgroundColor3 = Color3.fromRGB(14, 16, 24)
+    inner.BorderSizePixel = 0
+    inner.Parent = card
+    Instance.new("UICorner", inner).CornerRadius = UDim.new(0.22, 0)
+
+    local icon = Instance.new("ImageLabel")
+    icon.AnchorPoint = Vector2.new(0, 0.5)
+    icon.Position = UDim2.fromScale(0.03, 0.5)
+    icon.Size = UDim2.fromScale(0.2, 0.78)
+    icon.BackgroundColor3 = Color3.fromRGB(30, 33, 46)
+    icon.BorderSizePixel = 0
+    icon.ScaleType = Enum.ScaleType.Crop
+    icon.Image = (GRP.info and GRP.info.EmblemUrl) or ""
+    icon.Parent = inner
+    Instance.new("UICorner", icon).CornerRadius = UDim.new(0.2, 0)
+
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.Position = UDim2.fromScale(0.27, 0.09)
+    nameLbl.Size = UDim2.fromScale(0.7, 0.4)
+    nameLbl.BackgroundTransparency = 1
+    nameLbl.RichText = true
+    nameLbl.Text = GRP.esc(p.DisplayName) .. (owner and (" " .. GRP.BADGE) or "")
+    nameLbl.TextColor3 = Color3.fromRGB(245, 247, 255)
+    nameLbl.Font = Enum.Font.GothamBold
+    nameLbl.TextScaled = true
+    nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+    nameLbl.Parent = inner
+
+    local pillW = owner and 0.52 or math.clamp(0.14 + #data.role * 0.036, 0.24, 0.7)
+    local pill = Instance.new("Frame")
+    pill.Position = UDim2.fromScale(0.27, 0.57)
+    pill.Size = UDim2.fromScale(pillW, 0.31)
+    pill.BackgroundColor3 = accent
+    pill.BackgroundTransparency = 0.8
+    pill.BorderSizePixel = 0
+    pill.Parent = inner
+    Instance.new("UICorner", pill).CornerRadius = UDim.new(0.5, 0)
+
+    local roleLbl = Instance.new("TextLabel")
+    roleLbl.AnchorPoint = Vector2.new(0.5, 0.5)
+    roleLbl.Position = UDim2.fromScale(0.5, 0.5)
+    roleLbl.Size = UDim2.fromScale(0.86, 0.66)
+    roleLbl.BackgroundTransparency = 1
+    roleLbl.Text = owner and "SCRIPT OWNER" or data.role
+    roleLbl.TextColor3 = owner and Color3.new(1, 1, 1) or accent
+    roleLbl.Font = Enum.Font.GothamBold
+    roleLbl.TextScaled = true
+    roleLbl.Parent = pill
+
+    local textGrad
+    if owner then
+        textGrad = Instance.new("UIGradient", roleLbl)
+        textGrad.Color = GRP.seq(0.15, true)
+    end
+
+    bb.Parent = GRP.folder
+    TweenService:Create(card, TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {GroupTransparency = 0}):Play()
+
+    GRP.anim[p] = {bb = bb, border = border, text = textGrad, owner = owner, seed = math.random() * 6.28, birth = os.clock()}
+    return bb
+end
+
+function GRP.attach(p)
+    GRP.clearTag(p)
+    GRP.ver[p] = (GRP.ver[p] or 0) + 1
+    local my = GRP.ver[p]
+    if not (CONFIG.GroupTags and GRP.inKeystone and GRP.info and GRP.folder) then return end
+    task.spawn(function()
+        local data = GRP.playerData(p)
+        if not data or not S.alive or GRP.ver[p] ~= my or not p.Parent or not CONFIG.GroupTags then return end
+        local bb = GRP.build(p, data)
+        GRP.tags[p] = bb
+        local function adorn(c)
+            if not c then return end
+            if data.owner then GRP.applyHumanoid(p, c) end
+            task.spawn(function()
+                local leg
+                for _ = 1, 40 do
+                    leg = GRP.legPart(c)
+                    if leg or not c.Parent then break end
+                    task.wait(0.25)
+                end
+                if leg and bb.Parent and GRP.ver[p] == my then bb.Adornee = leg end
+            end)
+        end
+        adorn(p.Character)
+        GRP.conns[p] = p.CharacterAdded:Connect(adorn)
+    end)
+end
+
+function GRP.restoreBoards()
+    for lbl, info in pairs(GRP.boardLabels) do
+        pcall(function()
+            lbl.RichText = info.rich
+            lbl.Text = info.text
+        end)
+        GRP.boardLabels[lbl] = nil
+    end
+end
+
+function GRP.refresh()
+    for _, p in ipairs(Players:GetPlayers()) do GRP.clearTag(p) end
+    for p in pairs(GRP.tags) do GRP.clearTag(p) end
+    if not (CONFIG.GroupTags and GRP.inKeystone) then
+        GRP.restoreBoards()
+        return
+    end
+    task.spawn(function()
+        if not GRP.loadInfo() then
+            logLine("Group " .. GRP.name .. " not found")
+            return
+        end
+        for _, p in ipairs(Players:GetPlayers()) do GRP.attach(p) end
+    end)
+end
+
+---------------------------------------------------------------- chat tag
+function GRP.hookChat()
+    pcall(function()
+        GRP.prevIncoming = TextChatService.OnIncomingMessage
+        GRP.incomingFn = function(msg)
+            local props
+            if GRP.prevIncoming then
+                local ok, r = pcall(GRP.prevIncoming, msg)
+                if ok and typeof(r) == "Instance" then props = r end
+            end
+            if not (CONFIG.GroupTags and GRP.inKeystone and GRP.ownerId) then return props end
+            local src = msg.TextSource
+            if src and src.UserId == GRP.ownerId then
+                props = props or Instance.new("TextChatMessageProperties")
+                local pre = props.PrefixText
+                if pre == "" then pre = msg.PrefixText end
+                local newPre, n = pre:gsub(":%s*$", function() return GRP.BADGE .. ":" end)
+                if n == 0 then newPre = pre .. " " .. GRP.BADGE end
+                props.PrefixText = GRP.chatTag(GRP.phase()) .. " " .. newPre
+            end
+            return props
+        end
+        TextChatService.OnIncomingMessage = GRP.incomingFn
+    end)
+end
+
+---------------------------------------------------------------- leaderboard + animation loop
+function GRP.scan()
+    if not (CONFIG.GroupTags and GRP.inKeystone and GRP.ownerId) then return end
+    local chat = CoreGui:FindFirstChild("ExperienceChat")
+    if chat then
+        for _, o in ipairs(chat:GetDescendants()) do
+            if (o:IsA("TextLabel") or o:IsA("TextButton")) and not GRP.chatLabels[o] and o.Text:find(GRP.ZW, 1, true) then
+                GRP.chatLabels[o] = true
+            end
+        end
+    end
+    local owner = Players:GetPlayerByUserId(GRP.ownerId)
+    local list = CoreGui:FindFirstChild("PlayerList")
+    if owner and list then
+        for _, o in ipairs(list:GetDescendants()) do
+            if o:IsA("TextLabel") and o.Name == "PlayerName" and not GRP.boardLabels[o] then
+                local base = GRP.trim(o.Text)
+                if base == owner.DisplayName or base == owner.Name then
+                    GRP.boardLabels[o] = {text = o.Text, rich = o.RichText, name = owner.DisplayName}
+                end
+            end
+        end
+    end
+end
+
+function GRP.step()
+    local now = os.clock()
+    local phase = (now * 0.22) % 1
+    for p, e in pairs(GRP.anim) do
+        if not e.bb.Parent then
+            GRP.anim[p] = nil
+        else
+            local k = math.min((now - e.birth) / 0.7, 1)
+            local ease = 1 - (1 - k) ^ 3
+            e.bb.StudsOffset = Vector3.new(0.7 - (1 - ease) * 0.9, 0.07 * math.sin(now * 1.7 + e.seed), 0)
+            e.border.Color = GRP.seq(phase, e.owner)
+            if e.text then e.text.Color = GRP.seq(phase + 0.15, true) end
+        end
+    end
+
+    local pg = GRP.pg
+    if pg then
+        if pg.gui and pg.gui.Parent then
+            pg.border.Color = GRP.seq(phase, true)
+            pg.title.Color = GRP.seq(phase + 0.1, true)
+            pg.join.Color = GRP.seq(phase + 0.3, true)
+        else
+            GRP.pg = nil
+        end
+    end
+
+    if now - GRP.lastText > 0.06 and CONFIG.GroupTags and GRP.inKeystone then
+        GRP.lastText = now
+        local pat = GRP.ZW .. ".-" .. GRP.ZW
+        local chatStr = GRP.chatTag(phase)
+        for lbl in pairs(GRP.chatLabels) do
+            if not lbl.Parent then
+                GRP.chatLabels[lbl] = nil
+            else
+                local t = lbl.Text
+                local nt, n = t:gsub(pat, function() return chatStr end, 1)
+                if n > 0 and nt ~= t then lbl.Text = nt end
+            end
+        end
+        for lbl, info in pairs(GRP.boardLabels) do
+            if not lbl.Parent then
+                GRP.boardLabels[lbl] = nil
+            else
+                lbl.RichText = true
+                local txt = GRP.esc(info.name) .. " " .. GRP.BADGE .. "  " .. GRP.gradText("[SCRIPT OWNER]", phase)
+                if lbl.Text ~= txt then lbl.Text = txt end
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------- join prompt
+function GRP.showPrompt()
+    if GRP.promptShown or not (CONFIG.GroupAsk and GRP.inKeystone) then return end
+    local lp = Players.LocalPlayer
+    local okIn, inG = pcall(function() return lp:IsInGroup(GRP.id) end)
+    if okIn and inG then return end
+    GRP.promptShown = true
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "DonationBotGroupPrompt"
+    sg.ResetOnSpawn = false
+    sg.DisplayOrder = 100
+    sg.IgnoreGuiInset = true
+    sg.Parent = (gethui and gethui()) or CoreGui
+    GRP.promptGui = sg
+
+    local dim = Instance.new("Frame")
+    dim.Size = UDim2.fromScale(1, 1)
+    dim.BackgroundColor3 = Color3.new(0, 0, 0)
+    dim.BackgroundTransparency = 1
+    dim.BorderSizePixel = 0
+    dim.Parent = sg
+
+    local card = Instance.new("CanvasGroup")
+    card.AnchorPoint = Vector2.new(0.5, 0.5)
+    card.Position = UDim2.fromScale(0.5, 0.5)
+    card.Size = UDim2.fromOffset(380, 250)
+    card.BackgroundColor3 = Color3.new(1, 1, 1)
+    card.BorderSizePixel = 0
+    card.GroupTransparency = 1
+    card.Parent = sg
+    Instance.new("UICorner", card).CornerRadius = UDim.new(0, 20)
+    local cardScale = Instance.new("UIScale", card)
+    cardScale.Scale = 0.88
+    local border = Instance.new("UIGradient", card)
+    border.Rotation = 30
+    border.Color = GRP.seq(0, true)
+
+    local inner = Instance.new("Frame")
+    inner.Position = UDim2.fromOffset(2, 2)
+    inner.Size = UDim2.new(1, -4, 1, -4)
+    inner.BackgroundColor3 = Color3.fromRGB(16, 18, 26)
+    inner.BorderSizePixel = 0
+    inner.Parent = card
+    Instance.new("UICorner", inner).CornerRadius = UDim.new(0, 18)
+
+    local icon = Instance.new("ImageLabel")
+    icon.Position = UDim2.fromOffset(22, 22)
+    icon.Size = UDim2.fromOffset(64, 64)
+    icon.BackgroundColor3 = Color3.fromRGB(30, 33, 46)
+    icon.BorderSizePixel = 0
+    icon.ScaleType = Enum.ScaleType.Crop
+    icon.Image = (GRP.info and GRP.info.EmblemUrl) or ""
+    icon.Parent = inner
+    Instance.new("UICorner", icon).CornerRadius = UDim.new(0, 14)
+
+    local title = Instance.new("TextLabel")
+    title.Position = UDim2.fromOffset(98, 22)
+    title.Size = UDim2.new(1, -118, 0, 24)
+    title.BackgroundTransparency = 1
+    title.Text = "Join our Community"
+    title.TextColor3 = Color3.fromRGB(235, 238, 250)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 19
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = inner
+
+    local gname = Instance.new("TextLabel")
+    gname.Position = UDim2.fromOffset(98, 50)
+    gname.Size = UDim2.new(1, -118, 0, 30)
+    gname.BackgroundTransparency = 1
+    gname.Text = GRP.name
+    gname.TextColor3 = Color3.new(1, 1, 1)
+    gname.Font = Enum.Font.GothamBlack
+    gname.TextSize = 26
+    gname.TextXAlignment = Enum.TextXAlignment.Left
+    gname.Parent = inner
+    local gnameGrad = Instance.new("UIGradient", gname)
+    gnameGrad.Color = GRP.seq(0.1, true)
+
+    local desc = Instance.new("TextLabel")
+    desc.Position = UDim2.fromOffset(22, 100)
+    desc.Size = UDim2.new(1, -44, 0, 56)
+    desc.BackgroundTransparency = 1
+    desc.Text = "Join the Roblox Community Group to support the script and get your tag. It only takes a second!"
+    desc.TextColor3 = Color3.fromRGB(165, 171, 196)
+    desc.Font = Enum.Font.GothamMedium
+    desc.TextSize = 14
+    desc.TextWrapped = true
+    desc.TextXAlignment = Enum.TextXAlignment.Left
+    desc.TextYAlignment = Enum.TextYAlignment.Top
+    desc.Parent = inner
+
+    local function makeButton(text, x, w)
+        local b = Instance.new("TextButton")
+        b.Position = UDim2.fromOffset(x, 172)
+        b.Size = UDim2.fromOffset(w, 46)
+        b.AutoButtonColor = false
+        b.BorderSizePixel = 0
+        b.Text = text
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 16
+        b.Parent = inner
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 12)
+        local sc = Instance.new("UIScale", b)
+        local info = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        b.MouseEnter:Connect(function() TweenService:Create(sc, info, {Scale = 1.04}):Play() end)
+        b.MouseLeave:Connect(function() TweenService:Create(sc, info, {Scale = 1}):Play() end)
+        b.MouseButton1Down:Connect(function() TweenService:Create(sc, info, {Scale = 0.96}):Play() end)
+        b.MouseButton1Up:Connect(function() TweenService:Create(sc, info, {Scale = 1.04}):Play() end)
+        return b
+    end
+
+    local joinBtn = makeButton("Join Group", 22, 206)
+    joinBtn.BackgroundColor3 = Color3.new(1, 1, 1)
+    joinBtn.TextColor3 = Color3.fromRGB(14, 16, 24)
+    local joinGrad = Instance.new("UIGradient", joinBtn)
+    joinGrad.Color = GRP.seq(0.3, true)
+
+    local laterBtn = makeButton("Maybe later", 236, 122)
+    laterBtn.BackgroundColor3 = Color3.fromRGB(30, 33, 46)
+    laterBtn.TextColor3 = Color3.fromRGB(190, 196, 220)
+
+    GRP.pg = {gui = sg, border = border, title = gnameGrad, join = joinGrad}
+
+    local closing = false
+    local function close()
+        if closing then return end
+        closing = true
+        local info = TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+        TweenService:Create(card, info, {GroupTransparency = 1}):Play()
+        TweenService:Create(cardScale, info, {Scale = 0.92}):Play()
+        TweenService:Create(dim, info, {BackgroundTransparency = 1}):Play()
+        task.delay(0.3, function()
+            GRP.pg = nil
+            pcall(function() sg:Destroy() end)
+        end)
+    end
+
+    joinBtn.MouseButton1Click:Connect(function()
+        local copied = false
+        pcall(function()
+            if setclipboard then setclipboard(GRP.url) copied = true end
+        end)
+        local opened = pcall(function() game:GetService("GuiService"):OpenBrowserWindow(GRP.url) end)
+        joinBtn.Text = opened and "Opening group..." or (copied and "Link copied!" or GRP.url)
+        task.delay(1.6, close)
+    end)
+    laterBtn.MouseButton1Click:Connect(close)
+
+    local show = TweenInfo.new(0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+    TweenService:Create(dim, TweenInfo.new(0.35), {BackgroundTransparency = 0.5}):Play()
+    TweenService:Create(card, TweenInfo.new(0.35, Enum.EasingStyle.Quad), {GroupTransparency = 0}):Play()
+    TweenService:Create(cardScale, show, {Scale = 1}):Play()
+end
+
+---------------------------------------------------------------- lifecycle
+function GRP.cleanup()
+    for p in pairs(GRP.hum) do GRP.restoreHumanoid(p) end
+    for p, c in pairs(GRP.conns) do pcall(function() c:Disconnect() end) end
+    GRP.conns = {}
+    GRP.tags = {}
+    GRP.anim = {}
+    GRP.restoreBoards()
+    pcall(function()
+        if TextChatService.OnIncomingMessage == GRP.incomingFn then
+            TextChatService.OnIncomingMessage = GRP.prevIncoming
+        end
+    end)
+    pcall(function() GRP.folder:Destroy() end)
+    pcall(function() GRP.promptGui:Destroy() end)
+end
+
+pcall(function()
+    local f = Instance.new("Folder")
+    f.Name = "DonationBotGroupTags"
+    f.Parent = (gethui and gethui()) or CoreGui
+    GRP.folder = f
+end)
+
+track(RunService.RenderStepped:Connect(function() pcall(GRP.step) end))
+track(Players.PlayerAdded:Connect(function(p)
+    if GRP.inKeystone and GRP.info then GRP.attach(p) end
+end))
+track(Players.PlayerRemoving:Connect(function(p)
+    GRP.ver[p] = (GRP.ver[p] or 0) + 1
+    GRP.clearTag(p)
+end))
+
+task.spawn(function()
+    while S.alive do
+        task.wait(1)
+        pcall(GRP.scan)
+    end
+end)
+
+task.spawn(function()
+    local ok, name = pcall(function()
+        return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId).Name
+    end)
+    local n = tostring((ok and name) or game.Name or ""):lower()
+    GRP.inKeystone = n:find("keystone", 1, true) ~= nil
+    if GRP.inKeystone then
+        GRP.hookChat()
+        GRP.loadInfo()
+        GRP.showPrompt()
+        GRP.refresh()
+    end
+end)
+
+local function buildAsk(p)
+    local msg = buildAskBase(p)
+    if not (CONFIG.GroupAsk and GRP.inKeystone) then return msg end
+    local okIn, inG = pcall(function() return p:IsInGroup(GRP.id) end)
+    if okIn and inG then return msg end
+    local extra = string.format(pick(GRP.asks), GRP.name)
+    local full = msg .. " " .. extra
+    if #full > 200 then
+        extra = extra:gsub("^%l", string.upper)
+        full = msg:sub(1, 200 - #extra - 1) .. " " .. extra
+    end
+    return full
+end
+
+local function buildThanks(p, amount)
+    local mode = MODES[CONFIG.Mode] or MODES[1]
+    if mode.thanks then return modeMessage(mode.thanks, mode.casual, p, amount) end
+    for _ = 1, 10 do
+        local msg
+        if amount and amount > 0 and rng:NextNumber() < 0.45 then
+            msg = pick(THANKS_AMOUNT)
+        else
+            msg = pick(THANKS)
+        end
+        msg = variation(fill(msg, p, amount))
+        if not wasRecent(msg) then
+            remember(msg)
+            return msg
+        end
+    end
+    return fill(pick(THANKS), p, amount)
+end
+
+----------------------------------------------------------------------
+-- Helpers
+----------------------------------------------------------------------
+local function char() return plr.Character end
+local function getHRP(c) return c and c:FindFirstChild("HumanoidRootPart") end
+local function getHum(c) return c and c:FindFirstChildOfClass("Humanoid") end
+
+local function matchesKeyword(name)
+    name = name:lower()
+    for _, k in ipairs(TOOL_KEYWORDS) do
+        if name:find(k, 1, true) then return true end
+    end
+    return false
+end
+
+local function findTool()
+    local c = char()
+    local bp = plr:FindFirstChildOfClass("Backpack")
+    for _, container in ipairs({c, bp}) do
+        if container then
+            for _, t in ipairs(container:GetChildren()) do
+                if t:IsA("Tool") and matchesKeyword(t.Name) then
+                    return t
+                end
+            end
+        end
+    end
+end
+
+local function equipTool()
+    local c = char()
+    local hum = getHum(c)
+    local tool = findTool()
+    if tool and hum and tool.Parent ~= c then
+        pcall(function() hum:EquipTool(tool) end)
+    end
+end
+
+-- raw = true sends the message without the invisible script signature (used for owner commands)
+local function sendChat(msg, silent, raw)
+    local out = msg
+    if not raw and msg:sub(1, 1) ~= "/" and (utf8.len(msg) or #msg) + SIGLEN <= 200 then
+        out = msg .. SIG
+    end
+    local sent = false
+    if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+        local channels = TextChatService:FindFirstChild("TextChannels")
+        local channel = channels and channels:FindFirstChild("RBXGeneral")
+        if channel then
+            sent = pcall(function() channel:SendAsync(out) end)
+        end
+    end
+    if not sent then
+        local events = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
+        local say = events and events:FindFirstChild("SayMessageRequest")
+        if say then
+            sent = pcall(function() say:FireServer(out, "All") end)
+        end
+    end
+    if sent and not silent then announceLocal(msg) end
+    return sent
+end
+
+local function nearestPlayer()
+    local my = getHRP(char())
+    if not my then return nil end
+    local best, bestDist = nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= plr then
+            local th = getHRP(p.Character)
+            if th then
+                local d = (th.Position - my.Position).Magnitude
+                if d < bestDist then best, bestDist = p, d end
+            end
+        end
+    end
+    return best
+end
+
+----------------------------------------------------------------------
+-- Music
+----------------------------------------------------------------------
+local bgMusic
+local function setupMusic()
+    pcall(function()
+        bgMusic = Instance.new("Sound")
+        bgMusic.Name = "DonationBotMusic"
+        bgMusic.SoundId = "rbxassetid://" .. MUSIC_ID
+        bgMusic.Looped = true
+        bgMusic.Volume = CONFIG.MusicVolume
+        bgMusic.Parent = SoundService
+        if CONFIG.Music then bgMusic:Play() end
+    end)
+end
+
+local function refreshMusic()
+    if not bgMusic then return end
+    pcall(function()
+        bgMusic.Volume = CONFIG.MusicVolume
+        if CONFIG.Music then
+            if not bgMusic.IsPlaying then bgMusic:Play() end
+        else
+            bgMusic:Pause()
+        end
+    end)
+end
+
+task.spawn(function()
+    while S.alive do
+        if CONFIG.Music and bgMusic and not bgMusic.IsPlaying then
+            pcall(function() bgMusic:Play() end)
+        end
+        task.wait(3)
+    end
+end)
+
+----------------------------------------------------------------------
+-- Clientside text to speech (local player only, no queue so no delay)
+----------------------------------------------------------------------
+local ttsInst, ttsOut, ttsWire
+
+local function setupTTS()
+    pcall(function()
+        ttsInst = Instance.new("AudioTextToSpeech")
+        ttsInst.Name = "DonationBotTTS"
+        ttsInst.VoiceId = tostring(CONFIG.VoiceNum)
+        ttsInst.Parent = SoundService
+
+        ttsOut = Instance.new("AudioDeviceOutput")
+        ttsOut.Name = "DonationBotOut"
+        ttsOut.Parent = SoundService
+
+        ttsWire = Instance.new("Wire")
+        ttsWire.SourceInstance = ttsInst
+        ttsWire.TargetInstance = ttsOut
+        ttsWire.Parent = SoundService
+    end)
+end
+
+local function speak(text)
+    if not CONFIG.TTS or not ttsInst then return end
+    text = tostring(text):gsub("<[^>]+>", "")
+    if #text == 0 then return end
+    pcall(function() ttsInst:Pause() end)
+    pcall(function() ttsInst.VoiceId = tostring(CONFIG.VoiceNum) end)
+    pcall(function() ttsInst.Text = text end)
+    pcall(function() ttsInst.TimePosition = 0 end)
+    pcall(function() ttsInst:Play() end)
+end
+
+local recentLocal = {}
+announceLocal = function(text)
+    text = stripZW(tostring(text):gsub("<[^>]+>", ""))
+    if #text == 0 then return end
+    local key = text:lower()
+    local now = os.clock()
+    if recentLocal[key] and now - recentLocal[key] < 10 then return end
+    recentLocal[key] = now
+    for k, t in pairs(recentLocal) do
+        if now - t > 20 then recentLocal[k] = nil end
+    end
+    sceneSay("local", text)
+    speak(text)
+end
+
+----------------------------------------------------------------------
+-- Network ownership / desync + spam teleport
+----------------------------------------------------------------------
+local function boostNetwork()
+    pcall(function() settings().Physics.AllowSleep = false end)
+    pcall(function() settings().Network.IncomingReplicationLag = 0 end)
+    pcall(function() plr.SimulationRadius = math.huge end)
+    pcall(function() plr.MaximumSimulationRadius = math.huge end)
+    if sethiddenproperty then
+        pcall(function() sethiddenproperty(plr, "SimulationRadius", math.huge) end)
+        pcall(function() sethiddenproperty(plr, "MaximumSimulationRadius", math.huge) end)
+    end
+end
+
+pcall(function()
+    if setfflag then setfflag("S2PhysicsSenderRate", "2147483647") end
+end)
+
+local predVel, lastTPos, lastT = Vector3.zero, nil, nil
+local leadCache = 0.2
+
+local function getLead()
+    if CONFIG.LeadMs > 0 then return CONFIG.LeadMs / 1000 end
+    local ping = 0.1
+    pcall(function() ping = plr:GetNetworkPing() end)
+    return math.clamp(ping + 0.1, 0.08, 0.5)
+end
+
+track(RunService.Heartbeat:Connect(function(dt)
+    leadCache = getLead()
+    local t = S.lockTarget
+    local th = t and getHRP(t.Character)
+    if not th then
+        predVel, lastTPos, lastT = Vector3.zero, nil, nil
+        return
+    end
+    if t ~= lastT then
+        lastT, lastTPos, predVel = t, nil, Vector3.zero
+    end
+    local pos = th.Position
+    if lastTPos and dt > 0 then
+        local delta = pos - lastTPos
+        if delta.Magnitude > 40 then
+            predVel = Vector3.zero
+        else
+            predVel = predVel:Lerp(delta / dt, math.min(dt * 14, 1))
+        end
+    end
+    lastTPos = pos
+end))
+
+local function lockStep()
+    local target = S.lockTarget
+    if not target then return end
+    local my = getHRP(char())
+    local th = getHRP(target.Character)
+    if not my or not th then return end
+
+    -- predict where the target is on the server, then glue to that spot
+    local vel = th.AssemblyLinearVelocity
+    if vel.Magnitude < 1 then vel = predVel end
+    if vel.Magnitude > 90 then vel = vel.Unit * 90 end
+
+    local ahead = th.Position + vel * leadCache
+    local pos = ahead + th.CFrame.LookVector * CONFIG.FrontDistance
+    my.CFrame = CFrame.lookAt(pos, Vector3.new(ahead.X, pos.Y, ahead.Z))
+    my.AssemblyLinearVelocity = vel
+    my.AssemblyAngularVelocity = Vector3.zero
+end
+
+local function spamTP()
+    if not S.lockTarget then return end
+    for _ = 1, CONFIG.TPBurst do
+        lockStep()
+    end
+end
+
+track(RunService.Stepped:Connect(spamTP))
+track(RunService.PreSimulation:Connect(spamTP))
+track(RunService.PostSimulation:Connect(spamTP))
+track(RunService.RenderStepped:Connect(spamTP))
+track(RunService.Heartbeat:Connect(function()
+    spamTP()
+    if S.lockTarget then boostNetwork() end
+end))
+
+task.spawn(function()
+    while S.alive do
+        if S.lockTarget then
+            spamTP()
+            task.wait()
+        else
+            task.wait(0.1)
+        end
+    end
+end)
+
+track(RunService.Stepped:Connect(function()
+    if not (S.lockTarget and CONFIG.Noclip) then return end
+    local c = char()
+    if not c then return end
+    for _, p in ipairs(c:GetDescendants()) do
+        if p:IsA("BasePart") and p.CanCollide then p.CanCollide = false end
+    end
+end))
+
+track(RunService.Heartbeat:Connect(function()
+    if not CONFIG.AntiSit then return end
+    local hum = getHum(char())
+    if not hum then return end
+    if hum.Sit then hum.Sit = false end
+    if hum:GetState() == Enum.HumanoidStateType.Seated then
+        hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+    end
+    if hum:GetStateEnabled(Enum.HumanoidStateType.Seated) then
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Seated, false) end)
+    end
+end))
+
+track(plr.Idled:Connect(function()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end))
+
+----------------------------------------------------------------------
+-- Donation detection (leaderstats, attributes, system chat, GUI popups)
+----------------------------------------------------------------------
+local function registerDonation(donor, amount, source)
+    local now = os.clock()
+
+    if S.pending then
+        if donor and not S.pending.donor then S.pending.donor = donor end
+        if amount and not S.pending.amount then
+            S.pending.amount = amount
+            S.raised = S.raised + amount
+            statsRefresh()
+        end
+        return
+    end
+
+    if now - S.lastDonation < 6 then return end
+
+    S.lastDonation = now
+    S.donations = S.donations + 1
+    if amount then S.raised = S.raised + amount end
+    S.pending = {amount = amount, donor = donor, time = now, source = source}
+    logLine("Donation received" .. (amount and (" (+" .. amount .. ")") or "") .. " via " .. source)
+    statsRefresh()
+    celebrateHook(amount)
+end
+
+local function stripTags(s) return (tostring(s):gsub("<[^>]+>", "")) end
+
+local function parseDonationText(raw)
+    local text = stripTags(raw)
+    local lower = text:lower()
+
+    local hit = false
+    for _, w in ipairs({"donat", "tipped", "gifted", "sent you", "gave you", "tip of"}) do
+        if lower:find(w, 1, true) then hit = true break end
+    end
+    if not hit then return end
+
+    local mentionsMe = lower:find(plr.Name:lower(), 1, true)
+        or lower:find(plr.DisplayName:lower(), 1, true)
+        or lower:find("to you", 1, true)
+        or lower:find("you received", 1, true)
+    if not mentionsMe then return end
+
+    local donor, bestPos = nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= plr then
+            local a = lower:find(p.Name:lower(), 1, true)
+            local b = lower:find(p.DisplayName:lower(), 1, true)
+            local pos = math.min(a or math.huge, b or math.huge)
+            if pos < bestPos then bestPos, donor = pos, p end
+        end
+    end
+
+    local amt = text:match("(%d[%d,]*)%s*[Rr][Oo][Bb][Uu][Xx]")
+        or text:match("[Rr]%$%s*(%d[%d,]*)")
+        or text:match("%f[%d](%d[%d,]*)%f[%D]")
+    amt = amt and tonumber((amt:gsub(",", "")))
+
+    return donor, amt
+end
+
+local STAT_WORDS = {"rais", "donat", "dono", "tip", "earn", "receiv", "robux"}
+local function statMatches(name)
+    name = name:lower()
+    for _, w in ipairs(STAT_WORDS) do
+        if name:find(w, 1, true) then return true end
+    end
+    return false
+end
+
+task.spawn(function()
+    local ls = plr:WaitForChild("leaderstats", 60)
+    if not ls then return end
+    task.wait(1)
+
+    local cands, hasRaised = {}, false
+    for _, v in ipairs(ls:GetChildren()) do
+        if (v:IsA("IntValue") or v:IsA("NumberValue")) and statMatches(v.Name) then
+            table.insert(cands, v)
+            if v.Name:lower():find("rais", 1, true) then hasRaised = true end
+        end
+    end
+
+    local function connectStat(v)
+        local last = v.Value
+        track(v:GetPropertyChangedSignal("Value"):Connect(function()
+            local now = v.Value
+            if now > last then registerDonation(nil, now - last, "stats") end
+            last = now
+            gameRaisedRefresh()
+        end))
+    end
+
+    for _, v in ipairs(cands) do
+        if not hasRaised or v.Name:lower():find("rais", 1, true) then
+            if v.Name:lower():find("rais", 1, true) then S.gameStat = v end
+            connectStat(v)
+        end
+    end
+    gameRaisedRefresh()
+
+    track(ls.ChildAdded:Connect(function(v)
+        task.wait(0.2)
+        if (v:IsA("IntValue") or v:IsA("NumberValue")) and statMatches(v.Name) then
+            if not hasRaised or v.Name:lower():find("rais", 1, true) then connectStat(v) end
+        end
+    end))
+end)
+
+local attrLast = {}
+for k, v in pairs(plr:GetAttributes()) do
+    if type(v) == "number" then attrLast[k] = v end
+end
+track(plr.AttributeChanged:Connect(function(name)
+    local v = plr:GetAttribute(name)
+    if type(v) ~= "number" or not statMatches(name) then return end
+    local last = attrLast[name]
+    attrLast[name] = v
+    if last and v > last then registerDonation(nil, v - last, "attribute") end
+end))
+
+local function handleSystemText(text)
+    local donor, amt = parseDonationText(text)
+    if donor or amt then registerDonation(donor, amt, "chat") end
+end
+
+if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+    track(TextChatService.MessageReceived:Connect(function(message)
+        local src = message.TextSource
+        pcall(ownerOnMessage, message)
+        if src and src.UserId == plr.UserId then
+            if not isCommandText(message.Text) then announceLocal(message.Text) end
+        elseif src then
+            local t = S.lockTarget
+            if t and src.UserId == t.UserId then sceneSay("target", stripZW(message.Text)) end
+        else
+            handleSystemText(message.Text)
+        end
+    end))
+else
+    track(plr.Chatted:Connect(function(m) announceLocal(m) end))
+    local events = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
+    local done = events and events:FindFirstChild("OnMessageDoneFiltering")
+    if done then
+        track(done.OnClientEvent:Connect(function(data)
+            local from = data and data.FromSpeaker
+            if not (data and data.Message) then return end
+            if from == plr.Name then return end
+            if from and from ~= "" and Players:FindFirstChild(tostring(from)) then
+                local t = S.lockTarget
+                if t and t.Name == from then sceneSay("target", stripZW(data.Message)) end
+            else
+                handleSystemText(data.Message)
+            end
+        end))
+    end
+end
+
+local function checkLabel(l)
+    local ok, t = pcall(function() return l.Text end)
+    if not ok or type(t) ~= "string" or #t < 6 then return end
+    local lower = t:lower()
+    if lower:find("donated", 1, true) or lower:find("tipped", 1, true) then
+        handleSystemText(t)
+    end
+end
+
+task.spawn(function()
+    local pg = plr:WaitForChild("PlayerGui", 30)
+    if not pg then return end
+    track(pg.DescendantAdded:Connect(function(d)
+        if d:IsA("TextLabel") then
+            if d:IsDescendantOf(CoreGui) then return end
+            task.defer(checkLabel, d)
+            pcall(function()
+                d:GetPropertyChangedSignal("Text"):Connect(function() checkLabel(d) end)
+            end)
+        end
+    end))
+end)
+
+----------------------------------------------------------------------
+-- Server hop
+----------------------------------------------------------------------
+local function httpGet(url)
+    local ok, res = pcall(function() return game:HttpGet(url) end)
+    if ok and res then return res end
+    local req = request or http_request or (syn and syn.request)
+    if req then
+        local ok2, r = pcall(function() return req({Url = url, Method = "GET"}) end)
+        if ok2 and r then return r.Body end
+    end
+end
+
+local function loadVisited()
+    local data = {}
+    if isfile and readfile and isfile(VISITED_FILE) then
+        pcall(function() data = HttpService:JSONDecode(readfile(VISITED_FILE)) end)
+    end
+    local now = os.time()
+    for id, t in pairs(data) do
+        if type(t) ~= "number" or now - t > 1800 then data[id] = nil end
+    end
+    return data
+end
+
+local function saveVisited(data)
+    if writefile then
+        pcall(function() writefile(VISITED_FILE, HttpService:JSONEncode(data)) end)
+    end
+end
+
+local function queueSelf()
+    local q = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+    if not q then return end
+    local src
+    if CONFIG.ScriptURL ~= "" then
+        src = ('loadstring(game:HttpGet("%s"))()'):format(CONFIG.ScriptURL)
+    elseif isfile and isfile(SCRIPT_FILE) then
+        src = ('loadstring(readfile("%s"))()'):format(SCRIPT_FILE)
+    end
+    if src then
+        pcall(q, ('if not (isfile and isfile("%s")) then %s end'):format(OFF_FILE, src))
+    end
+end
+
+-- queue once per load so every teleport (hop or game teleport) re-runs and auto-starts the bot
+if delfile and isfile and isfile(OFF_FILE) then pcall(delfile, OFF_FILE) end
+queueSelf()
+
+local function serverHop()
+    if S.hopping then return end
+    S.hopping = true
+    local placeId = game.PlaceId
+    local visited = loadVisited()
+    visited[game.JobId] = os.time()
+    saveVisited(visited)
+    saveStats()
+    logLine("Server hopping")
+
+    local cursor = ""
+    for _ = 1, 6 do
+        local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100%s")
+            :format(placeId, cursor ~= "" and ("&cursor=" .. cursor) or "")
+        local body = httpGet(url)
+        if body then
+            local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+            if ok and data and data.data then
+                local choices = {}
+                for _, s in ipairs(data.data) do
+                    if s.id ~= game.JobId and not visited[s.id] and s.playing and s.maxPlayers
+                        and s.playing >= CONFIG.MinPlayers and s.playing < s.maxPlayers - 1 then
+                        table.insert(choices, s)
+                    end
+                end
+                if #choices > 0 then
+                    local pick2 = choices[rng:NextInteger(1, math.min(#choices, 15))]
+                    TeleportService:TeleportToPlaceInstance(placeId, pick2.id, plr)
+                    task.delay(20, function() S.hopping = false end)
+                    return true
+                end
+                cursor = data.nextPageCursor or ""
+                if cursor == "" then break end
+            end
+        end
+        task.wait(1.5)
+    end
+    TeleportService:Teleport(placeId, plr)
+    task.delay(20, function() S.hopping = false end)
+    return false
+end
+
+track(TeleportService.TeleportInitFailed:Connect(function()
+    S.hopping = false
+    if S.running and CONFIG.AutoHop then
+        task.wait(3)
+        serverHop()
+    end
+end))
+
+----------------------------------------------------------------------
+-- Bot logic
+----------------------------------------------------------------------
+local function pickTarget()
+    local cands, waiting = {}, 0
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= plr and not S.visited[p.UserId] then
+            if CONFIG.PremiumOnly and p.MembershipType ~= Enum.MembershipType.Premium then
+                S.visited[p.UserId] = true
+            elseif p.Character and getHRP(p.Character) then
+                table.insert(cands, p)
+            else
+                waiting = waiting + 1
+            end
+        end
+    end
+    if #cands == 0 then return nil, waiting end
+    if CONFIG.PremiumFirst then
+        local prem = {}
+        for _, p in ipairs(cands) do
+            if p.MembershipType == Enum.MembershipType.Premium then table.insert(prem, p) end
+        end
+        if #prem > 0 then cands = prem end
+    end
+    return cands[rng:NextInteger(1, #cands)], waiting
+end
+
+local function processDonation()
+    local d = S.pending
+    if not d then return end
+
+    if not d.donor then
+        local t0 = os.clock()
+        while os.clock() - t0 < 1.2 and not d.donor and S.alive do task.wait(0.05) end
+    end
+    S.pending = nil
+
+    local donor = d.donor
+    if not donor or not donor.Parent then donor = S.lockTarget or nearestPlayer() end
+
+    table.insert(S.history, {
+        name = donor and (donor.DisplayName .. " (@" .. donor.Name .. ")") or "Unknown",
+        amount = d.amount or 0,
+        time = os.time(),
+    })
+    while #S.history > 40 do table.remove(S.history, 1) end
+    statsRefresh()
+    bannerHook(("💸 Donation from %s: +%s R$"):format(donor and donor.DisplayName or "someone", tostring(d.amount or "?")))
+
+    if donor then
+        S.visited[donor.UserId] = true
+        S.lockTarget = donor
+        setTarget("Thanking " .. donor.DisplayName)
+        setStatus("Donation received!")
+        logLine("Thanking " .. donor.DisplayName)
+        equipTool()
+        sendChat(buildThanks(donor, d.amount))
+        task.wait(2.5)
+    end
+end
+
+local function waitWindow(seconds, target)
+    local t0 = os.clock()
+    local lastEquip, followed = 0, false
+    while S.running and S.alive and os.clock() - t0 < seconds do
+        if S.pending then return "donated" end
+        if not target.Parent then return "left" end
+        local elapsed = os.clock() - t0
+        if CONFIG.FollowUp and not followed and elapsed > seconds * 0.55 then
+            followed = true
+            sendChat(variation(pick(FOLLOWUPS)))
+        end
+        if os.clock() - lastEquip > 2 then
+            equipTool()
+            lastEquip = os.clock()
+        end
+        setStatus(("Waiting for donation (%ds)"):format(math.ceil(seconds - elapsed)))
+        task.wait(0.1)
+    end
+    return S.pending and "donated" or "timeout"
+end
+
+local function mainLoop()
+    while S.running and S.alive do
+        equipTool()
+        if S.pending then processDonation() end
+
+        local target, waiting = pickTarget()
+        if not target then
+            S.lockTarget = nil
+            if waiting > 0 and S.noCharRetries < 5 then
+                S.noCharRetries = S.noCharRetries + 1
+                setStatus("Waiting for players to load")
+                task.wait(2)
+            elseif CONFIG.AutoHop then
+                setTarget("None")
+                setStatus("Server finished, hopping")
+                serverHop()
+                task.wait(25)
+            else
+                setTarget("None")
+                setStatus("Server finished")
+                task.wait(3)
+            end
+        else
+            S.noCharRetries = 0
+            S.visited[target.UserId] = true
+            S.asked = S.asked + 1
+            statsRefresh()
+
+            S.lockTarget = target
+            local tag = target.MembershipType == Enum.MembershipType.Premium and " [Premium]" or ""
+            setTarget(target.DisplayName .. tag)
+            setStatus("Spam teleporting to target")
+            logLine("Asking " .. target.DisplayName .. tag)
+            equipTool()
+
+            sendChat(buildAsk(target))
+
+            local result = waitWindow(CONFIG.WaitAfterAsk, target)
+            if result == "donated" then
+                processDonation()
+            end
+        end
+    end
+    S.lockTarget = nil
+end
+
+local uiOnStart = function() end
+
+local function startCore()
+    if S.running then return end
+    S.running = true
+    S.noCharRetries = 0
+    uiOnStart()
+    task.spawn(mainLoop)
+end
+
+-- auto start (independent of the UI so a UI problem can never stop it)
+task.spawn(function()
+    if not plr.Character then plr.CharacterAdded:Wait() end
+    plr.Character:WaitForChild("HumanoidRootPart", 10)
+    task.wait(0.5)
+    if S.alive and CONFIG.AutoStart and not S.userStopped then startCore() end
+    if S.alive and CONFIG.HeadlessOnLoad then
+        task.wait(1)
+        sendChat("/headless", true)
+    end
+end)
+
+-- watchdog: if the bot is somehow not running a few seconds after load, start it
+task.delay(6, function()
+    if S.alive and CONFIG.AutoStart and not S.running and not S.userStopped then
+        startCore()
+    end
+end)
+
+----------------------------------------------------------------------
+-- UI
+----------------------------------------------------------------------
+local THEME = {
+    bg = Color3.fromRGB(14, 14, 20),
+    card = Color3.fromRGB(25, 25, 35),
+    card2 = Color3.fromRGB(37, 37, 52),
+    text = Color3.fromRGB(236, 236, 246),
+    sub = Color3.fromRGB(145, 145, 168),
+    accent = Color3.fromRGB(99, 102, 241),
+    good = Color3.fromRGB(52, 199, 120),
+    bad = Color3.fromRGB(232, 84, 84),
+}
+
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+
+local function corner(o, r)
+    new("UICorner", {CornerRadius = UDim.new(0, r or 8)}, o)
+end
+
+if getgenv and getgenv().DonationBotGui then
+    pcall(function() getgenv().DonationBotGui:Destroy() end)
+end
+if getgenv and getgenv().DonationBotBlack then
+    pcall(function() getgenv().DonationBotBlack:Destroy() end)
+end
+
+local blackGui = new("ScreenGui", {
+    Name = "DonationBotBlack", ResetOnSpawn = false, IgnoreGuiInset = true,
+    DisplayOrder = 1, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+pcall(function() blackGui.Parent = CoreGui end)
+if not blackGui.Parent then blackGui.Parent = plr:WaitForChild("PlayerGui") end
+if getgenv then getgenv().DonationBotBlack = blackGui end
+
+local blackFrame = new("Frame", {
+    Size = UDim2.new(1, 0, 1, 0),
+    BackgroundColor3 = Color3.new(0, 0, 0),
+    BorderSizePixel = 0,
+    Active = false,
+    Visible = CONFIG.BlackScreen,
+}, blackGui)
+
+local gui = new("ScreenGui", {Name = "DonationBotUI", ResetOnSpawn = false, DisplayOrder = 2, ZIndexBehavior = Enum.ZIndexBehavior.Sibling})
+pcall(function() gui.Parent = CoreGui end)
+if not gui.Parent then gui.Parent = plr:WaitForChild("PlayerGui") end
+if getgenv then getgenv().DonationBotGui = gui end
+
+if CONFIG.Disable3D then
+    pcall(function() RunService:Set3dRenderingEnabled(false) end)
+end
+
+----------------------------------------------------------------------
+-- FX: loud alert sound, falling robux, donation banner
+----------------------------------------------------------------------
+if getgenv and getgenv().DonationBotFX then
+    pcall(function() getgenv().DonationBotFX:Destroy() end)
+end
+
+local fxGui = new("ScreenGui", {
+    Name = "DonationBotFX", ResetOnSpawn = false, IgnoreGuiInset = true,
+    DisplayOrder = 5, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+pcall(function() fxGui.Parent = CoreGui end)
+if not fxGui.Parent then fxGui.Parent = plr:WaitForChild("PlayerGui") end
+if getgenv then getgenv().DonationBotFX = fxGui end
+
+local ALERT_SOUND_ID = "rbxassetid://79392333090964"
+
+task.spawn(function()
+    pcall(function()
+        local s = Instance.new("Sound")
+        s.SoundId = ALERT_SOUND_ID
+        game:GetService("ContentProvider"):PreloadAsync({s})
+        s:Destroy()
+    end)
+end)
+
+local function playAlertSound()
+    if not CONFIG.AlertSound then return end
+    pcall(function()
+        local s = Instance.new("Sound")
+        s.Name = "DonationBotAlert"
+        s.SoundId = ALERT_SOUND_ID
+        s.Volume = CONFIG.AlertVolume
+        s.Parent = SoundService
+        s.Ended:Connect(function() s:Destroy() end)
+        s:Play()
+        task.delay(30, function() if s.Parent then s:Destroy() end end)
+    end)
+end
+
+local RAIN_SYMBOLS = {"R$", "💵", "💸", "R$", "💰"}
+local RAIN_COLORS = {
+    Color3.fromRGB(72, 220, 120), Color3.fromRGB(255, 214, 10),
+    Color3.fromRGB(120, 255, 160), Color3.fromRGB(255, 255, 255),
+}
+local activeRain = 0
+
+local function spawnBill()
+    if activeRain > 220 then return end
+    activeRain = activeRain + 1
+    local size = rng:NextInteger(22, 46)
+    local startX = rng:NextNumber(0, 1)
+    local rot = rng:NextInteger(-40, 40)
+    local label = new("TextLabel", {
+        Size = UDim2.new(0, size * 1.6, 0, size),
+        AnchorPoint = Vector2.new(0.5, 1),
+        Position = UDim2.new(startX, 0, 0, -10),
+        BackgroundTransparency = 1,
+        Text = pick(RAIN_SYMBOLS),
+        TextColor3 = pick(RAIN_COLORS),
+        TextSize = size,
+        Font = Enum.Font.GothamBlack,
+        Rotation = rot,
+        ZIndex = 5,
+    }, fxGui)
+    local dur = rng:NextNumber(2.2, 4.2)
+    local endX = math.clamp(startX + rng:NextNumber(-0.08, 0.08), 0, 1)
+    local tw = TweenService:Create(label, TweenInfo.new(dur, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+        Position = UDim2.new(endX, 0, 1, size + 20),
+        Rotation = rot + rng:NextInteger(-220, 220),
+    })
+    tw.Completed:Connect(function()
+        activeRain = activeRain - 1
+        label:Destroy()
+    end)
+    tw:Play()
+end
+
+local function rainBurst(count)
+    task.spawn(function()
+        for i = 1, count do
+            if not S.alive then return end
+            spawnBill()
+            if i % 3 == 0 then task.wait(2.2 / (count / 3)) end
+        end
+    end)
+end
+
+local banner = new("TextLabel", {
+    Size = UDim2.new(0.9, 0, 0, 52),
+    AnchorPoint = Vector2.new(0.5, 0),
+    Position = UDim2.new(0.5, 0, 0, -90),
+    BackgroundColor3 = Color3.fromRGB(18, 58, 34),
+    TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold,
+    TextSize = 17,
+    TextWrapped = true,
+    Text = "",
+    ZIndex = 6,
+}, fxGui)
+corner(banner, 12)
+new("UISizeConstraint", {MaxSize = Vector2.new(400, 80)}, banner)
+new("UIStroke", {Color = Color3.fromRGB(52, 199, 120), Thickness = 2}, banner)
+
+local bannerToken = 0
+local function showBanner(text)
+    bannerToken = bannerToken + 1
+    local mine = bannerToken
+    banner.Text = text
+    banner.Position = UDim2.new(0.5, 0, 0, -90)
+    TweenService:Create(banner, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+        Position = UDim2.new(0.5, 0, 0, 18),
+    }):Play()
+    task.delay(4.5, function()
+        if bannerToken == mine then
+            TweenService:Create(banner, TweenInfo.new(0.3), {Position = UDim2.new(0.5, 0, 0, -90)}):Play()
+        end
+    end)
+end
+
+celebrateHook = function(amount)
+    playAlertSound()
+    if CONFIG.RobuxRain then
+        rainBurst(50 + math.min(math.floor((amount or 0) / 2), 90))
+    end
+end
+bannerHook = showBanner
+
+----------------------------------------------------------------------
+-- Headshot scene on the black screen (typewriter bubbles + beeps)
+----------------------------------------------------------------------
+local sceneRoot = new("Frame", {
+    Name = "Scene", Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1,
+    Visible = CONFIG.Scene,
+}, blackGui)
+
+local stars = {}
+for i = 1, 28 do
+    local sz = rng:NextInteger(2, 4)
+    local star = new("Frame", {
+        Size = UDim2.new(0, sz, 0, sz),
+        Position = UDim2.new(rng:NextNumber(), 0, rng:NextNumber(), 0),
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+    }, sceneRoot)
+    corner(star, 2)
+    stars[i] = {obj = star, speed = rng:NextNumber(0.6, 2.2), phase = rng:NextNumber(0, 6.28)}
+end
+
+local beepPool, beepIdx = {}, 0
+for i = 1, 8 do
+    local b = Instance.new("Sound")
+    b.Name = "DonationBotBeep"
+    b.SoundId = "rbxasset://sounds/electronicpingshort.wav"
+    b.Volume = CONFIG.BeepVolume
+    b.Parent = SoundService
+    beepPool[i] = b
+end
+
+local function beep(pitch)
+    if CONFIG.BeepVolume <= 0 then return end
+    beepIdx = beepIdx % #beepPool + 1
+    local b = beepPool[beepIdx]
+    pcall(function()
+        b.Volume = CONFIG.BeepVolume
+        b.PlaybackSpeed = pitch * (0.94 + rng:NextNumber() * 0.12)
+        b.TimePosition = 0
+        b:Play()
+    end)
+end
+
+local function computeBase()
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    return math.clamp(math.min(vp.X / 480, vp.Y / 330), 0.5, 1.2)
+end
+
+local function buildCard(xScale, accent, pitch, phase)
+    local holder = new("Frame", {
+        Size = UDim2.new(0, 200, 0, 270),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(xScale, 0, 0.5, 0),
+        BackgroundTransparency = 1,
+    }, sceneRoot)
+    local holderScale = new("UIScale", {Scale = 0}, holder)
+
+    local bubble = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        AnchorPoint = Vector2.new(0.5, 1),
+        Position = UDim2.new(0.5, 0, 0, 98),
+        BackgroundColor3 = Color3.fromRGB(30, 30, 44),
+        BorderSizePixel = 0,
+        Visible = false,
+    }, holder)
+    corner(bubble, 12)
+    new("UIStroke", {Color = accent, Thickness = 1.5}, bubble)
+    new("UIPadding", {
+        PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8),
+        PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10),
+    }, bubble)
+    local bubbleScale = new("UIScale", {Scale = 0}, bubble)
+
+    local tail = new("Frame", {
+        Size = UDim2.new(0, 12, 0, 12),
+        Position = UDim2.new(0.5, -6, 1, 10),
+        Rotation = 45,
+        BackgroundColor3 = Color3.fromRGB(30, 30, 44),
+        BorderSizePixel = 0,
+    }, bubble)
+
+    local label = new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        Text = "",
+        TextColor3 = Color3.new(1, 1, 1),
+        TextSize = 14,
+        Font = Enum.Font.GothamMedium,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Center,
+        MaxVisibleGraphemes = 0,
+        ZIndex = 2,
+    }, bubble)
+
+    local ring = new("Frame", {
+        Size = UDim2.new(0, 110, 0, 110),
+        AnchorPoint = Vector2.new(0.5, 0),
+        Position = UDim2.new(0.5, 0, 0, 106),
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BorderSizePixel = 0,
+    }, holder)
+    new("UICorner", {CornerRadius = UDim.new(1, 0)}, ring)
+    local ringScale = new("UIScale", {Scale = 1}, ring)
+    local gradient = new("UIGradient", {
+        Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, accent),
+            ColorSequenceKeypoint.new(0.5, Color3.new(1, 1, 1)),
+            ColorSequenceKeypoint.new(1, accent),
+        }),
+    }, ring)
+
+    local glow = new("UIStroke", {
+        Color = Color3.fromRGB(70, 255, 120),
+        Thickness = 0,
+        Transparency = 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, ring)
+
+    local image = new("ImageLabel", {
+        Size = UDim2.new(1, -8, 1, -8),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, 0, 0.5, 0),
+        BackgroundColor3 = Color3.fromRGB(20, 20, 30),
+        BorderSizePixel = 0,
+        Image = "",
+        ScaleType = Enum.ScaleType.Crop,
+    }, ring)
+    new("UICorner", {CornerRadius = UDim.new(1, 0)}, image)
+
+    local nameLabel = new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 22),
+        Position = UDim2.new(0, 0, 0, 222),
+        BackgroundTransparency = 1,
+        Text = "",
+        TextColor3 = Color3.new(1, 1, 1),
+        Font = Enum.Font.GothamBold,
+        TextSize = 17,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    }, holder)
+
+    local userLabel = new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 18),
+        Position = UDim2.new(0, 0, 0, 245),
+        BackgroundTransparency = 1,
+        Text = "",
+        TextColor3 = THEME.sub,
+        Font = Enum.Font.GothamMedium,
+        TextSize = 12,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    }, holder)
+
+    return {
+        holder = holder, holderScale = holderScale,
+        bubble = bubble, bubbleScale = bubbleScale, label = label,
+        ring = ring, ringScale = ringScale, gradient = gradient, image = image,
+        nameLabel = nameLabel, userLabel = userLabel,
+        visible = false, player = nil, base = computeBase(),
+        queue = {}, typing = false, speaking = false,
+        msgToken = 0, bubbleToken = 0, swapToken = 0,
+        pitch = pitch, phase = phase,
+        glow = glow, normalSeq = gradient.Color,
+        level = 0, voiceToken = 0, greenOn = false,
+    }
+end
+
+local localCard = buildCard(0.2, THEME.accent, 1.5, 0)
+local targetCard = buildCard(0.8, THEME.good, 1.15, 1.6)
+
+local GREEN_SEQ = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(40, 220, 90)),
+    ColorSequenceKeypoint.new(0.5, Color3.fromRGB(190, 255, 205)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(40, 220, 90)),
+})
+
+local function clearVoice(card)
+    card.voiceToken = card.voiceToken + 1
+    for _, k in ipairs({"analyzer", "wire"}) do
+        if card[k] then
+            pcall(function() card[k]:Destroy() end)
+            card[k] = nil
+        end
+    end
+    card.level = 0
+    card.greenOn = false
+    pcall(function()
+        card.gradient.Color = card.normalSeq
+        card.glow.Thickness = 0
+        card.glow.Transparency = 1
+    end)
+end
+
+local function attachVoice(card, player)
+    local my = card.voiceToken
+    if not player then return end
+    task.spawn(function()
+        local tries = 0
+        while S.alive and my == card.voiceToken and tries < 90 do
+            local input = player:FindFirstChildWhichIsA("AudioDeviceInput", true)
+            if input then
+                local an, w
+                pcall(function()
+                    an = Instance.new("AudioAnalyzer")
+                    an.Name = "DonationBotAnalyzer"
+                    pcall(function() an.SpectrumEnabled = false end)
+                    an.Parent = SoundService
+                    w = Instance.new("Wire")
+                    w.SourceInstance = input
+                    w.TargetInstance = an
+                    w.Parent = SoundService
+                end)
+                if an and w then
+                    if my == card.voiceToken then
+                        card.analyzer, card.wire = an, w
+                    else
+                        pcall(function() an:Destroy() end)
+                        pcall(function() w:Destroy() end)
+                    end
+                    return
+                end
+            end
+            tries = tries + 1
+            task.wait(1)
+        end
+    end)
+end
+
+local function resetCard(card)
+    card.msgToken = card.msgToken + 1
+    card.bubbleToken = card.bubbleToken + 1
+    card.queue = {}
+    card.speaking = false
+    card.bubble.Visible = false
+    card.bubbleScale.Scale = 0
+    card.label.MaxVisibleGraphemes = 0
+end
+
+local function pump(card)
+    if card.typing then return end
+    card.typing = true
+    task.spawn(function()
+        while S.alive and #card.queue > 0 do
+            local my = card.msgToken
+            local msg = table.remove(card.queue, 1)
+
+            card.bubbleToken = card.bubbleToken + 1
+            card.label.Text = msg
+            card.label.MaxVisibleGraphemes = 0
+            card.bubble.Visible = true
+            card.bubbleScale.Scale = 0.4
+            TweenService:Create(card.bubbleScale, TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale = 1}):Play()
+            task.wait(0.15)
+
+            local n = utf8.len(msg) or #msg
+            card.speaking = true
+            for i = 1, n do
+                if my ~= card.msgToken or not S.alive then break end
+                card.label.MaxVisibleGraphemes = i
+                local ok, cp = pcall(function() return utf8.codepoint(msg, utf8.offset(msg, i)) end)
+                if not (ok and (cp == 32 or cp == 10)) then beep(card.pitch) end
+                local d = 0.038
+                if ok and (cp == 44 or cp == 46 or cp == 33 or cp == 63) then d = 0.13 end
+                task.wait(d)
+            end
+            card.speaking = false
+            if my ~= card.msgToken then break end
+            card.label.MaxVisibleGraphemes = -1
+
+            local hold = math.clamp(1.2 + n * 0.035, 2, 6)
+            local t0 = os.clock()
+            while S.alive and my == card.msgToken and os.clock() - t0 < hold and #card.queue == 0 do
+                task.wait(0.1)
+            end
+            if my ~= card.msgToken then break end
+
+            if #card.queue == 0 then
+                local tok = card.bubbleToken
+                TweenService:Create(card.bubbleScale, TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.In), {Scale = 0}):Play()
+                task.wait(0.22)
+                if tok == card.bubbleToken and my == card.msgToken then card.bubble.Visible = false end
+            end
+        end
+        card.typing = false
+        card.speaking = false
+        if S.alive and #card.queue > 0 then pump(card) end
+    end)
+end
+
+local function cardSay(card, text)
+    text = stripTags(stripZW(text))
+    text = text:gsub("%s+", " ")
+    text = text:match("^%s*(.-)%s*$") or ""
+    if #text == 0 then return end
+    if (utf8.len(text) or #text) > 140 then
+        local off = utf8.offset(text, 138)
+        text = (off and text:sub(1, off - 1) or text:sub(1, 137)) .. "..."
+    end
+    if #card.queue >= 3 then table.remove(card.queue, 1) end
+    table.insert(card.queue, text)
+    pump(card)
+end
+
+local function cardSwap(card, player)
+    card.swapToken = card.swapToken + 1
+    local my = card.swapToken
+    resetCard(card)
+    clearVoice(card)
+    task.spawn(function()
+        if card.visible then
+            card.visible = false
+            card.player = nil
+            TweenService:Create(card.holderScale, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.In), {Scale = 0}):Play()
+            task.wait(0.25)
+        end
+        if my ~= card.swapToken or not S.alive then return end
+        if not player or not player.Parent then return end
+
+        card.image.Image = ("rbxthumb://type=AvatarHeadShot&id=%d&w=420&h=420"):format(player.UserId)
+        card.nameLabel.Text = player.DisplayName
+        card.userLabel.Text = "@" .. player.Name .. (player.MembershipType == Enum.MembershipType.Premium and "  ⭐" or "")
+        card.player = player
+        card.visible = true
+        attachVoice(card, player)
+        card.holderScale.Scale = 0
+        TweenService:Create(card.holderScale, TweenInfo.new(0.5, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale = card.base}):Play()
+    end)
+end
+
+sceneSay = function(who, text)
+    if not CONFIG.Scene then return end
+    if who == "local" then
+        if localCard.visible then cardSay(localCard, text) end
+    elseif who == "target" then
+        if targetCard.visible and targetCard.player == S.lockTarget then
+            cardSay(targetCard, text)
+        end
+    end
+end
+
+local function applyBase()
+    local b = computeBase()
+    for _, card in ipairs({localCard, targetCard}) do
+        card.base = b
+        if card.visible then card.holderScale.Scale = b end
+    end
+end
+do
+    local cam = workspace.CurrentCamera
+    if cam then track(cam:GetPropertyChangedSignal("ViewportSize"):Connect(applyBase)) end
+end
+
+local sceneClock = os.clock()
+track(RunService.Heartbeat:Connect(function(dt)
+    if not CONFIG.Scene then return end
+    local t = os.clock() - sceneClock
+    for _, st in ipairs(stars) do
+        st.obj.BackgroundTransparency = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(t * st.speed + st.phase))
+    end
+    for _, card in ipairs({localCard, targetCard}) do
+        if card.visible then
+            local raw = 0
+            if card.analyzer then
+                local ok, v = pcall(function() return card.analyzer.PeakLevel end)
+                if ok and type(v) == "number" then raw = v end
+            end
+            card.level = card.level + (raw - card.level) * math.min(dt * 18, 1)
+            local talking = card.level > 0.02
+
+            local typingPulse = card.speaking and (1 + math.sin(t * 20) * 0.05) or 1
+            local voiceScale = 1 + math.clamp(card.level * 2.2, 0, 0.42)
+            card.ringScale.Scale = math.max(typingPulse, voiceScale)
+
+            card.ring.Position = UDim2.new(0.5, 0, 0, 106 + math.sin(t * 2 + card.phase) * 4)
+            card.gradient.Rotation = (card.gradient.Rotation + dt * 90) % 360
+
+            if talking ~= card.greenOn then
+                card.greenOn = talking
+                card.gradient.Color = talking and GREEN_SEQ or card.normalSeq
+            end
+            card.glow.Thickness = talking and (3 + math.clamp(card.level * 16, 0, 12)) or 0
+            card.glow.Transparency = talking and (1 - math.clamp(card.level * 3, 0.25, 0.95)) or 1
+        end
+    end
+end))
+
+cardSwap(localCard, plr)
+
+task.spawn(function()
+    local current = nil
+    while S.alive do
+        if S.lockTarget ~= current then
+            current = S.lockTarget
+            cardSwap(targetCard, current)
+        end
+        task.wait(0.1)
+    end
+end)
+
+----------------------------------------------------------------------
+-- OWNER COMMANDS (group owner only)
+-- Script users are detected through the invisible chat signature.
+-- Commands are only obeyed when they come from the group owner AND
+-- the receiver is also in the group. Everything here is a harmless prank:
+-- the "ban" is just a fake screen that closes by itself.
+----------------------------------------------------------------------
+local OWN = {
+    users = {},         -- [userId] = last time a script signature was seen
+    inGroup = {},       -- [userId] = cached IsInGroup result
+    seen = {},          -- [nonce] = time (replay protection)
+    selected = nil,     -- selected userId in the panel
+    reasonIdx = 1,
+    panel = nil,
+    fakeGui = nil,
+    rows = {},
+    reasons = {
+        "Excessive swag detected",
+        "Being way too generous",
+        "Failed the vibe check",
+        "Unauthorized fun",
+        "Chat spam (the irony)",
+        "Too cool for this server",
+        "Exploiting good vibes",
+        "Skill issue",
+    },
+}
+
+function OWN.isOwner()
+    return GRP.ownerId ~= nil and plr.UserId == GRP.ownerId
+end
+
+function OWN.checkGroup(p)
+    local c = OWN.inGroup[p.UserId]
+    if c == nil then
+        local ok, inG = pcall(function() return p:IsInGroup(GRP.id) end)
+        c = ok and inG or false
+        OWN.inGroup[p.UserId] = c
+    end
+    return c
+end
+
+---------------------------------------------------------------- fake ban screen (receiver side)
+function OWN.closeFake()
+    if OWN.fakeGui then
+        pcall(function() OWN.fakeGui:Destroy() end)
+        OWN.fakeGui = nil
+    end
+end
+
+function OWN.showFake(kind, reason, preview)
+    OWN.closeFake()
+    local banned = kind == "B"
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "DonationBotFakeBan"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 250
+    sg.Parent = (gethui and gethui()) or CoreGui
+    OWN.fakeGui = sg
+
+    local dim = new("Frame", {
+        Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0),
+        BackgroundTransparency = 1, BorderSizePixel = 0, Active = true,
+    }, sg)
+
+    local card = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(360, 270), BackgroundColor3 = Color3.fromRGB(32, 34, 40),
+        BorderSizePixel = 0,
+    }, sg)
+    corner(card, 12)
+    new("UIStroke", {Color = Color3.fromRGB(232, 84, 84), Thickness = 2}, card)
+    local sc = new("UIScale", {Scale = 0.8}, card)
+
+    new("TextLabel", {
+        Position = UDim2.fromOffset(18, 16), Size = UDim2.new(1, -36, 0, 28),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 22,
+        TextColor3 = Color3.fromRGB(255, 90, 90), TextXAlignment = Enum.TextXAlignment.Left,
+        Text = banned and "You have been banned" or "You have been kicked",
+    }, card)
+
+    new("TextLabel", {
+        Position = UDim2.fromOffset(18, 52), Size = UDim2.new(1, -36, 0, 72),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 14,
+        TextColor3 = Color3.fromRGB(215, 218, 230), TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+        Text = (banned and "Reason: " or "Reason: ") .. tostring(reason)
+            .. (banned and "\nDuration: forever and ever (jk)" or "\nYou may rejoin... eventually."),
+    }, card)
+
+    local note = new("TextLabel", {
+        Position = UDim2.fromOffset(18, 128), Size = UDim2.new(1, -36, 0, 54),
+        BackgroundColor3 = Color3.fromRGB(45, 48, 58), BorderSizePixel = 0,
+        Font = Enum.Font.GothamBold, TextSize = 12, TextWrapped = true,
+        TextColor3 = Color3.fromRGB(255, 214, 10),
+        Text = "😂 JUST A PRANK from the script owner" .. (preview and " (preview)" or "")
+            .. ". Nothing was actually banned or kicked.",
+    }, card)
+    corner(note, 8)
+
+    local timeLbl = new("TextLabel", {
+        Position = UDim2.fromOffset(18, 190), Size = UDim2.new(1, -36, 0, 16),
+        BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextSize = 11,
+        TextColor3 = THEME.sub, TextXAlignment = Enum.TextXAlignment.Left, Text = "",
+    }, card)
+
+    local ok = new("TextButton", {
+        Position = UDim2.fromOffset(18, 214), Size = UDim2.new(1, -36, 0, 38),
+        BackgroundColor3 = THEME.good, BorderSizePixel = 0, AutoButtonColor = true,
+        Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = Color3.new(1, 1, 1),
+        Text = "Haha ok, dismiss",
+    }, card)
+    corner(ok, 8)
+
+    TweenService:Create(dim, TweenInfo.new(0.3), {BackgroundTransparency = 0.35}):Play()
+    TweenService:Create(sc, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale = 1}):Play()
+
+    ok.MouseButton1Click:Connect(function()
+        if OWN.fakeGui == sg then OWN.closeFake() end
+    end)
+
+    task.spawn(function()
+        for i = 20, 1, -1 do
+            if OWN.fakeGui ~= sg or not S.alive then return end
+            timeLbl.Text = ("Closing automatically in %ds"):format(i)
+            task.wait(1)
+        end
+        if OWN.fakeGui == sg then OWN.closeFake() end
+    end)
+end
+
+---------------------------------------------------------------- receiving side
+function OWN.recordUser(userId)
+    OWN.users[userId] = os.clock()
+end
+
+ownerOnMessage = function(message)
+    if not CONFIG.OwnerPranks then return end
+    local src = message.TextSource
+    if not src then return end
+    local payload = decodeZW(message.Text)
+    if not payload then return end
+
+    -- another copy of the script announcing itself
+    if payload == "DB" then
+        if src.UserId ~= plr.UserId then OWN.recordUser(src.UserId) end
+        return
+    end
+
+    -- everything below is an owner command: only the group owner is obeyed
+    if not (GRP.ownerId and src.UserId == GRP.ownerId) then return end
+    if src.UserId == plr.UserId then return end
+    local act, target, ridx, nonce = payload:match("^C,(%a),(%d+),(%d+),(%d+)$")
+    if not act then return end
+
+    -- ignore old messages (chat history) and replays
+    local okT, ts = pcall(function() return message.Timestamp.UnixTimestamp end)
+    if okT and ts and os.time() - ts > 30 then return end
+    local now = os.clock()
+    if OWN.seen[nonce] and now - OWN.seen[nonce] < 120 then return end
+    OWN.seen[nonce] = now
+
+    -- receiver must be in the group too
+    local okIn, inG = pcall(function() return plr:IsInGroup(GRP.id) end)
+    if not (okIn and inG) then return end
+    if target ~= "0" and tonumber(target) ~= plr.UserId then return end
+
+    if act == "S" then
+        -- scan: reply with the signature so the owner can see we are here
+        task.delay(rng:NextNumber(0.5, 8), function()
+            if S.alive then sendChat("✅", true) end
+        end)
+    elseif act == "B" or act == "K" then
+        local reason = OWN.reasons[tonumber(ridx)] or OWN.reasons[1]
+        logLine("Owner prank: fake " .. (act == "B" and "ban" or "kick"))
+        OWN.showFake(act, reason, false)
+    elseif act == "X" then
+        OWN.closeFake()
+    end
+end
+
+---------------------------------------------------------------- sending side (owner only)
+function OWN.send(act, targetId)
+    if not OWN.isOwner() then return end
+    local nonce = rng:NextInteger(1000, 9999)
+    local payload = ("C,%s,%d,%d,%d"):format(act, targetId or 0, OWN.reasonIdx, nonce)
+    OWN.seen[tostring(nonce)] = os.clock()
+    sendChat("👑" .. encodeZW(payload), true, true)
+end
+
+function OWN.eligible()
+    local list = {}
+    for userId in pairs(OWN.users) do
+        local p = Players:GetPlayerByUserId(userId)
+        if p and p ~= plr and OWN.checkGroup(p) then
+            table.insert(list, p)
+        end
+    end
+    table.sort(list, function(a, b) return a.DisplayName:lower() < b.DisplayName:lower() end)
+    return list
+end
+
+function OWN.refreshPanel()
+    local pn = OWN.panel
+    if not (pn and pn.gui and pn.gui.Parent) then return end
+    local list = OWN.eligible()
+    pn.count.Text = ("Script users in group: %d"):format(#list)
+
+    if OWN.selected then
+        local still = false
+        for _, p in ipairs(list) do if p.UserId == OWN.selected then still = true end end
+        if not still then OWN.selected = nil end
+    end
+
+    for _, r in pairs(OWN.rows) do pcall(function() r:Destroy() end) end
+    OWN.rows = {}
+    for i, p in ipairs(list) do
+        local sel = OWN.selected == p.UserId
+        local row = new("TextButton", {
+            Size = UDim2.new(1, 0, 0, 26), LayoutOrder = i,
+            BackgroundColor3 = sel and THEME.accent or THEME.card2, BorderSizePixel = 0,
+            Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = THEME.text,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Text = "  " .. p.DisplayName .. "  (@" .. p.Name .. ")",
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        }, pn.list)
+        corner(row, 6)
+        row.MouseButton1Click:Connect(function()
+            OWN.selected = (OWN.selected == p.UserId) and nil or p.UserId
+            OWN.refreshPanel()
+        end)
+        OWN.rows[#OWN.rows + 1] = row
+    end
+    pn.sel.Text = OWN.selected and ("Selected: " .. (Players:GetPlayerByUserId(OWN.selected) and Players:GetPlayerByUserId(OWN.selected).DisplayName or "?")) or "Selected: none (tap a user)"
+end
+
+function OWN.buildPanel()
+    if OWN.panel or not OWN.isOwner() then return end
+
+    local sg = new("ScreenGui", {
+        Name = "DonationBotOwnerPanel", ResetOnSpawn = false, DisplayOrder = 30,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    })
+    pcall(function() sg.Parent = (gethui and gethui()) or CoreGui end)
+    if not sg.Parent then sg.Parent = plr:WaitForChild("PlayerGui") end
+
+    local crown = new("TextButton", {
+        Size = UDim2.fromOffset(42, 42), AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -10, 0, 120), BackgroundColor3 = Color3.fromRGB(255, 190, 40),
+        Text = "👑", TextSize = 20, Font = Enum.Font.GothamBold, ZIndex = 10,
+    }, sg)
+    corner(crown, 21)
+
+    local frame = new("Frame", {
+        Size = UDim2.fromOffset(280, 400), AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5), BackgroundColor3 = THEME.bg,
+        BorderSizePixel = 0, Visible = false, ClipsDescendants = true,
+    }, sg)
+    corner(frame, 12)
+    new("UIStroke", {Color = Color3.fromRGB(255, 190, 40), Thickness = 1.5}, frame)
+    local scale = new("UIScale", {}, frame)
+    local function fit()
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+        scale.Scale = math.clamp(math.min((vp.X - 16) / 280, (vp.Y - 40) / 400), 0.5, 1)
+    end
+    fit()
+
+    local head = new("TextLabel", {
+        Size = UDim2.new(1, -40, 0, 34), Position = UDim2.fromOffset(12, 4),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 14,
+        TextColor3 = Color3.fromRGB(255, 200, 70), TextXAlignment = Enum.TextXAlignment.Left,
+        Text = "👑 OWNER COMMANDS",
+    }, frame)
+    local x = new("TextButton", {
+        Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -32, 0, 8),
+        BackgroundColor3 = THEME.card2, Text = "✕", TextColor3 = THEME.text,
+        Font = Enum.Font.GothamBold, TextSize = 12,
+    }, frame)
+    corner(x, 6)
+
+    local count = new("TextLabel", {
+        Size = UDim2.new(1, -24, 0, 16), Position = UDim2.fromOffset(12, 38),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 11,
+        TextColor3 = THEME.sub, TextXAlignment = Enum.TextXAlignment.Left,
+        Text = "Script users in group: 0",
+    }, frame)
+
+    local list = new("ScrollingFrame", {
+        Size = UDim2.new(1, -24, 0, 130), Position = UDim2.fromOffset(12, 58),
+        BackgroundColor3 = THEME.card, BorderSizePixel = 0, ScrollBarThickness = 3,
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    }, frame)
+    corner(list, 8)
+    new("UIListLayout", {Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder}, list)
+    new("UIPadding", {PaddingTop = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4)}, list)
+
+    local sel = new("TextLabel", {
+        Size = UDim2.new(1, -24, 0, 16), Position = UDim2.fromOffset(12, 194),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 11,
+        TextColor3 = THEME.text, TextXAlignment = Enum.TextXAlignment.Left,
+        Text = "Selected: none (tap a user)",
+    }, frame)
+
+    local reasonBtn = new("TextButton", {
+        Size = UDim2.new(1, -24, 0, 28), Position = UDim2.fromOffset(12, 214),
+        BackgroundColor3 = THEME.card2, Font = Enum.Font.GothamMedium, TextSize = 11,
+        TextColor3 = THEME.text, TextTruncate = Enum.TextTruncate.AtEnd, Text = "",
+    }, frame)
+    corner(reasonBtn, 6)
+    local function refreshReason()
+        reasonBtn.Text = "◂ " .. OWN.reasons[OWN.reasonIdx] .. " ▸"
+    end
+    refreshReason()
+    reasonBtn.MouseButton1Click:Connect(function()
+        OWN.reasonIdx = OWN.reasonIdx % #OWN.reasons + 1
+        refreshReason()
+    end)
+
+    local function mk(text, y, color, x0, w)
+        local b = new("TextButton", {
+            Size = UDim2.new(w or 1, w and -18 or -24, 0, 32),
+            Position = UDim2.new(0, x0 or 12, 0, y),
+            BackgroundColor3 = color, BorderSizePixel = 0, Font = Enum.Font.GothamBold,
+            TextSize = 12, TextColor3 = Color3.new(1, 1, 1), Text = text,
+        }, frame)
+        corner(b, 8)
+        return b
+    end
+
+    local function needSel()
+        if not OWN.selected then
+            logLine("Owner: pick a user first")
+            return false
+        end
+        return true
+    end
+
+    local scanBtn = mk("🔍 Scan for script users", 250, THEME.accent)
+    local banBtn = mk("🔨 Fake ban selected", 288, THEME.bad, 12, 0.5)
+    local kickBtn = mk("👢 Fake kick selected", 288, Color3.fromRGB(230, 140, 40), 146, 0.5)
+    local allBtn = mk("🔨 Fake ban ALL script users", 326, Color3.fromRGB(170, 50, 50))
+    local clearBtn = mk("✖ Clear", 364, THEME.card2, 12, 0.5)
+    local prevBtn = mk("👁 Preview on me", 364, THEME.card2, 146, 0.5)
+
+    scanBtn.MouseButton1Click:Connect(function()
+        OWN.send("S", 0)
+        logLine("Owner: scanning for script users")
+    end)
+    banBtn.MouseButton1Click:Connect(function()
+        if needSel() then OWN.send("B", OWN.selected) logLine("Owner: fake ban sent") end
+    end)
+    kickBtn.MouseButton1Click:Connect(function()
+        if needSel() then OWN.send("K", OWN.selected) logLine("Owner: fake kick sent") end
+    end)
+    allBtn.MouseButton1Click:Connect(function()
+        OWN.send("B", 0)
+        logLine("Owner: fake ban sent to all script users")
+    end)
+    clearBtn.MouseButton1Click:Connect(function()
+        OWN.send("X", OWN.selected or 0)
+    end)
+    prevBtn.MouseButton1Click:Connect(function()
+        OWN.showFake("B", OWN.reasons[OWN.reasonIdx], true)
+    end)
+
+    crown.MouseButton1Click:Connect(function()
+        frame.Visible = not frame.Visible
+        if frame.Visible then OWN.refreshPanel() end
+    end)
+    x.MouseButton1Click:Connect(function() frame.Visible = false end)
+
+    OWN.panel = {gui = sg, frame = frame, count = count, list = list, sel = sel}
+    OWN.refreshPanel()
+    logLine("Owner commands unlocked")
+end
+
+function OWN.cleanup()
+    OWN.closeFake()
+    if OWN.panel then pcall(function() OWN.panel.gui:Destroy() end) end
+    OWN.panel = nil
+    pcall(function()
+        if TextChatService.OnIncomingMessage == OWN.incomingFn then
+            TextChatService.OnIncomingMessage = OWN.prevIncoming
+        end
+    end)
+end
+
+-- hide the raw owner command text in chat (installed early so the group hook chains onto it)
+pcall(function()
+    OWN.prevIncoming = TextChatService.OnIncomingMessage
+    OWN.incomingFn = function(msg)
+        local props
+        if OWN.prevIncoming then
+            local ok, r = pcall(OWN.prevIncoming, msg)
+            if ok and typeof(r) == "Instance" then props = r end
+        end
+        if isCommandText(msg.Text) then
+            props = props or Instance.new("TextChatMessageProperties")
+            props.Text = "👑 owner command"
+        end
+        return props
+    end
+    TextChatService.OnIncomingMessage = OWN.incomingFn
+end)
+
+-- find out who the group owner is, then unlock the panel if that is us
+task.spawn(function()
+    GRP.loadInfo()
+    if S.alive and OWN.isOwner() and CONFIG.OwnerPranks then
+        OWN.buildPanel()
+    end
+end)
+
+task.spawn(function()
+    while S.alive do
+        task.wait(1.5)
+        -- forget users that left / stale cache
+        for userId in pairs(OWN.users) do
+            if not Players:GetPlayerByUserId(userId) then
+                OWN.users[userId] = nil
+                OWN.inGroup[userId] = nil
+            end
+        end
+        if OWN.panel and OWN.panel.frame.Visible then pcall(OWN.refreshPanel) end
+    end
+end)
+
+local FULL_H = 560
+local main = new("Frame", {
+    Size = UDim2.new(0, 310, 0, FULL_H),
+    AnchorPoint = Vector2.new(0.5, 0),
+    Position = UDim2.new(0.5, 0, 0, 28),
+    BackgroundColor3 = THEME.bg,
+    BorderSizePixel = 0,
+    ClipsDescendants = true,
+}, gui)
+corner(main, 12)
+
+local uiScale = new("UIScale", {}, main)
+local function fitToScreen()
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    local scale = math.min((vp.X - 16) / 310, (vp.Y - 70) / FULL_H)
+    uiScale.Scale = math.clamp(scale, 0.45, 1)
+end
+fitToScreen()
+do
+    local cam = workspace.CurrentCamera
+    if cam then track(cam:GetPropertyChangedSignal("ViewportSize"):Connect(fitToScreen)) end
+end
+new("UIStroke", {Color = Color3.fromRGB(55, 55, 75), Thickness = 1}, main)
+
+local header = new("Frame", {Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = THEME.card, BorderSizePixel = 0}, main)
+corner(header, 12)
+new("Frame", {Size = UDim2.new(1, 0, 0, 12), Position = UDim2.new(0, 0, 1, -12), BackgroundColor3 = THEME.card, BorderSizePixel = 0}, header)
+
+local dot = new("Frame", {Size = UDim2.new(0, 8, 0, 8), Position = UDim2.new(0, 14, 0.5, -4), BackgroundColor3 = THEME.bad, BorderSizePixel = 0}, header)
+corner(dot, 4)
+
+new("TextLabel", {
+    Size = UDim2.new(1, -110, 1, 0), Position = UDim2.new(0, 30, 0, 0),
+    BackgroundTransparency = 1, Text = "Donation Bot v3", TextColor3 = THEME.text,
+    Font = Enum.Font.GothamBold, TextSize = 15, TextXAlignment = Enum.TextXAlignment.Left,
+}, header)
+
+local minBtn = new("TextButton", {
+    Size = UDim2.new(0, 26, 0, 26), Position = UDim2.new(1, -68, 0.5, -13),
+    BackgroundColor3 = THEME.card2, Text = "–", TextColor3 = THEME.text,
+    Font = Enum.Font.GothamBold, TextSize = 16,
+}, header)
+corner(minBtn, 6)
+
+local closeBtn = new("TextButton", {
+    Size = UDim2.new(0, 26, 0, 26), Position = UDim2.new(1, -36, 0.5, -13),
+    BackgroundColor3 = THEME.bad, Text = "✕", TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold, TextSize = 12,
+}, header)
+corner(closeBtn, 6)
+
+local body = new("ScrollingFrame", {
+    Size = UDim2.new(1, 0, 1, -44), Position = UDim2.new(0, 0, 0, 44),
+    BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+    ScrollBarImageColor3 = THEME.accent, CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, main)
+new("UIPadding", {PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 10), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)}, body)
+new("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, body)
+
+local order = 0
+local function nextOrder() order = order + 1 return order end
+
+local statusCard = new("Frame", {Size = UDim2.new(1, 0, 0, 74), BackgroundColor3 = THEME.card, BorderSizePixel = 0, LayoutOrder = nextOrder()}, body)
+corner(statusCard, 10)
+local statusLabel = new("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 22), Position = UDim2.new(0, 10, 0, 8), BackgroundTransparency = 1,
+    Text = "Idle", TextColor3 = THEME.text, Font = Enum.Font.GothamBold, TextSize = 13,
+    TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+}, statusCard)
+local targetLabel = new("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 18), Position = UDim2.new(0, 10, 0, 30), BackgroundTransparency = 1,
+    Text = "Target: none", TextColor3 = THEME.sub, Font = Enum.Font.Gotham, TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+}, statusCard)
+local uptimeLabel = new("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 18), Position = UDim2.new(0, 10, 0, 50), BackgroundTransparency = 1,
+    Text = "Uptime: 00:00:00", TextColor3 = THEME.sub, Font = Enum.Font.Gotham, TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, statusCard)
+
+setStatus = function(t) statusLabel.Text = t end
+setTarget = function(t) targetLabel.Text = "Target: " .. t end
+
+task.spawn(function()
+    local ticks = 0
+    while S.alive do
+        local s = math.floor(S.totalBase + (os.clock() - S.started))
+        uptimeLabel.Text = ("Uptime: %02d:%02d:%02d"):format(math.floor(s / 3600), math.floor(s / 60) % 60, s % 60)
+        ticks = ticks + 1
+        if ticks % 15 == 0 then saveStats() end
+        task.wait(1)
+    end
+end)
+
+local statsRow = new("Frame", {Size = UDim2.new(1, 0, 0, 54), BackgroundTransparency = 1, LayoutOrder = nextOrder()}, body)
+new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, statsRow)
+
+local function statCard(title, idx)
+    local c = new("Frame", {Size = UDim2.new(1 / 3, -6, 1, 0), BackgroundColor3 = THEME.card, BorderSizePixel = 0, LayoutOrder = idx}, statsRow)
+    corner(c, 10)
+    local v = new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 26), Position = UDim2.new(0, 0, 0, 6), BackgroundTransparency = 1,
+        Text = "0", TextColor3 = THEME.text, Font = Enum.Font.GothamBold, TextSize = 17,
+    }, c)
+    new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 14), Position = UDim2.new(0, 0, 0, 32), BackgroundTransparency = 1,
+        Text = title, TextColor3 = THEME.sub, Font = Enum.Font.Gotham, TextSize = 10,
+    }, c)
+    return v
+end
+
+local askedVal = statCard("ASKED", 1)
+local donVal = statCard("DONATIONS", 2)
+local raisedVal = statCard("RAISED", 3)
+
+local histCard = new("Frame", {
+    Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+    BackgroundColor3 = THEME.card, BorderSizePixel = 0, LayoutOrder = nextOrder(),
+}, body)
+corner(histCard, 10)
+new("UIPadding", {PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)}, histCard)
+new("UIListLayout", {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder}, histCard)
+
+new("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "DONATION HISTORY",
+    TextColor3 = THEME.sub, Font = Enum.Font.GothamBold, TextSize = 10,
+    TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 1,
+}, histCard)
+
+local gameRaisedLabel = new("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, Text = "In-game raised: n/a",
+    TextColor3 = THEME.good, Font = Enum.Font.GothamBold, TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 2,
+}, histCard)
+
+local histLabel = new("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+    Text = "No donations yet", TextColor3 = THEME.text, Font = Enum.Font.Code, TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+    TextWrapped = true, LayoutOrder = 3,
+}, histCard)
+
+gameRaisedRefresh = function()
+    if S.gameStat then
+        gameRaisedLabel.Text = "In-game raised: " .. tostring(S.gameStat.Value)
+    end
+end
+
+local function historyRefresh()
+    if #S.history == 0 then
+        histLabel.Text = "No donations yet"
+        return
+    end
+    local lines = {}
+    for i = #S.history, math.max(1, #S.history - 7), -1 do
+        local h = S.history[i]
+        table.insert(lines, ("%s  %s  +%s R$"):format(os.date("%H:%M", h.time or 0), tostring(h.name), tostring(h.amount or 0)))
+    end
+    histLabel.Text = table.concat(lines, "\n")
+end
+
+statsRefresh = function()
+    askedVal.Text = tostring(S.asked)
+    donVal.Text = tostring(S.donations)
+    raisedVal.Text = tostring(S.raised)
+    historyRefresh()
+    gameRaisedRefresh()
+    saveStats()
+end
+
+local startBtn = new("TextButton", {
+    Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = THEME.good, Text = "Start",
+    TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 14,
+    LayoutOrder = nextOrder(),
+}, body)
+corner(startBtn, 10)
+
+local hopBtn = new("TextButton", {
+    Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = THEME.card2, Text = "Hop server now",
+    TextColor3 = THEME.text, Font = Enum.Font.GothamBold, TextSize = 12,
+    LayoutOrder = nextOrder(),
+}, body)
+corner(hopBtn, 10)
+
+local resetBtn = new("TextButton", {
+    Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = THEME.card2, Text = "Reset saved stats",
+    TextColor3 = THEME.sub, Font = Enum.Font.GothamBold, TextSize = 11,
+    LayoutOrder = nextOrder(),
+}, body)
+corner(resetBtn, 10)
+resetBtn.MouseButton1Click:Connect(function()
+    S.asked, S.donations, S.raised = 0, 0, 0
+    S.history = {}
+    S.totalBase = 0
+    S.started = os.clock()
+    statsRefresh()
+    logLine("Stats reset")
+end)
+
+local testBtn = new("TextButton", {
+    Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = THEME.card2, Text = "Test donation alert",
+    TextColor3 = THEME.sub, Font = Enum.Font.GothamBold, TextSize = 11,
+    LayoutOrder = nextOrder(),
+}, body)
+corner(testBtn, 10)
+testBtn.MouseButton1Click:Connect(function()
+    celebrateHook(50)
+    bannerHook("💸 Donation from Test: +50 R$")
+    sceneSay("local", "hey! could you spare a few robux?")
+    speak("hey! could you spare a few robux?")
+    task.delay(2.5, function() sceneSay("target", "sure, one sec!") end)
+end)
+
+local logCard = new("Frame", {
+    Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+    BackgroundColor3 = THEME.card, BorderSizePixel = 0, LayoutOrder = nextOrder(),
+}, body)
+corner(logCard, 10)
+new("UIPadding", {PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)}, logCard)
+local logLabel = new("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+    Text = "Activity log", TextColor3 = THEME.sub, Font = Enum.Font.Code, TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true,
+}, logCard)
+
+local logLines = {}
+logLine = function(t)
+    table.insert(logLines, os.date("%H:%M:%S") .. "  " .. t)
+    if #logLines > 6 then table.remove(logLines, 1) end
+    logLabel.Text = table.concat(logLines, "\n")
+end
+
+new("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, Text = "SETTINGS",
+    TextColor3 = THEME.sub, Font = Enum.Font.GothamBold, TextSize = 10,
+    TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrder(),
+}, body)
+
+local function makeToggle(text, key, onChange)
+    local row = new("Frame", {Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = THEME.card, BorderSizePixel = 0, LayoutOrder = nextOrder()}, body)
+    corner(row, 10)
+    new("TextLabel", {
+        Size = UDim2.new(1, -70, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1,
+        Text = text, TextColor3 = THEME.text, Font = Enum.Font.Gotham, TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    local pill = new("TextButton", {
+        Size = UDim2.new(0, 40, 0, 20), Position = UDim2.new(1, -52, 0.5, -10),
+        BackgroundColor3 = CONFIG[key] and THEME.accent or THEME.card2, Text = "", AutoButtonColor = false,
+    }, row)
+    corner(pill, 10)
+    local knob = new("Frame", {
+        Size = UDim2.new(0, 16, 0, 16),
+        Position = CONFIG[key] and UDim2.new(1, -18, 0.5, -8) or UDim2.new(0, 2, 0.5, -8),
+        BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0,
+    }, pill)
+    corner(knob, 8)
+    pill.MouseButton1Click:Connect(function()
+        CONFIG[key] = not CONFIG[key]
+        local on = CONFIG[key]
+        TweenService:Create(pill, TweenInfo.new(0.15), {BackgroundColor3 = on and THEME.accent or THEME.card2}):Play()
+        TweenService:Create(knob, TweenInfo.new(0.15), {Position = on and UDim2.new(1, -18, 0.5, -8) or UDim2.new(0, 2, 0.5, -8)}):Play()
+        saveSettings()
+        if onChange then onChange(on) end
+    end)
+end
+
+local function makeStepper(text, key, step, minV, maxV, onChange)
+    local row = new("Frame", {Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = THEME.card, BorderSizePixel = 0, LayoutOrder = nextOrder()}, body)
+    corner(row, 10)
+    new("TextLabel", {
+        Size = UDim2.new(1, -120, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1,
+        Text = text, TextColor3 = THEME.text, Font = Enum.Font.Gotham, TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    local function btn(label, x)
+        local b = new("TextButton", {
+            Size = UDim2.new(0, 24, 0, 24), Position = UDim2.new(1, x, 0.5, -12),
+            BackgroundColor3 = THEME.card2, Text = label, TextColor3 = THEME.text,
+            Font = Enum.Font.GothamBold, TextSize = 14,
+        }, row)
+        corner(b, 6)
+        return b
+    end
+    local minus = btn("−", -104)
+    local plus = btn("+", -34)
+    local val = new("TextLabel", {
+        Size = UDim2.new(0, 42, 0, 24), Position = UDim2.new(1, -78, 0.5, -12), BackgroundTransparency = 1,
+        Text = tostring(CONFIG[key]), TextColor3 = THEME.text, Font = Enum.Font.GothamBold, TextSize = 12,
+    }, row)
+    local function set(v)
+        CONFIG[key] = math.clamp(v, minV, maxV)
+        val.Text = tostring(CONFIG[key])
+        saveSettings()
+        if onChange then onChange(CONFIG[key]) end
+    end
+    minus.MouseButton1Click:Connect(function() set(CONFIG[key] - step) end)
+    plus.MouseButton1Click:Connect(function() set(CONFIG[key] + step) end)
+end
+
+local modeRow = new("Frame", {Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = THEME.card, BorderSizePixel = 0, LayoutOrder = nextOrder()}, body)
+corner(modeRow, 10)
+new("TextLabel", {
+    Size = UDim2.new(0.4, 0, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1,
+    Text = "Beg style", TextColor3 = THEME.text, Font = Enum.Font.Gotham, TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, modeRow)
+local modeBtn = new("TextButton", {
+    Size = UDim2.new(0.55, -12, 0, 26), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0),
+    BackgroundColor3 = THEME.accent, Text = "", TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold, TextSize = 12,
+}, modeRow)
+corner(modeBtn, 6)
+local function refreshMode()
+    modeBtn.Text = "◂ " .. (MODES[CONFIG.Mode] or MODES[1]).name .. " ▸"
+end
+refreshMode()
+modeBtn.MouseButton1Click:Connect(function()
+    CONFIG.Mode = (CONFIG.Mode % #MODES) + 1
+    refreshMode()
+    saveSettings()
+    logLine("Beg style: " .. MODES[CONFIG.Mode].name)
+end)
+
+makeToggle("Premium users first", "PremiumFirst")
+makeToggle("Premium users only", "PremiumOnly")
+makeToggle("Auto server hop", "AutoHop")
+makeToggle("Follow-up message", "FollowUp")
+makeToggle("Group join prompt (Keystone)", "GroupAsk")
+makeToggle("Group tags & SCRIPT OWNER (Keystone)", "GroupTags", function() GRP.refresh() end)
+makeToggle("Owner prank commands (group)", "OwnerPranks", function(on)
+    if on then
+        if OWN.isOwner() then OWN.buildPanel() end
+    else
+        OWN.closeFake()
+        if OWN.panel then pcall(function() OWN.panel.gui:Destroy() end) OWN.panel = nil end
+    end
+end)
+makeToggle("Noclip while locked", "Noclip")
+makeToggle("Anti sit", "AntiSit", function(on)
+    if not on then
+        local hum = getHum(char())
+        if hum then pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end) end
+    end
+end)
+makeToggle("Auto start on run", "AutoStart")
+makeToggle("Send /headless on load", "HeadlessOnLoad")
+makeToggle("Black screen", "BlackScreen", function(on) blackFrame.Visible = on end)
+makeToggle("Disable 3D rendering", "Disable3D", function(on)
+    pcall(function() RunService:Set3dRenderingEnabled(not on) end)
+end)
+makeToggle("Donation alert sound", "AlertSound")
+makeToggle("Robux rain", "RobuxRain")
+makeStepper("Alert volume", "AlertVolume", 1, 0, 10)
+makeToggle("Background music", "Music", refreshMusic)
+makeToggle("Headshot scene", "Scene", function(on) sceneRoot.Visible = on end)
+makeStepper("Beep volume", "BeepVolume", 0.5, 0, 10)
+makeToggle("Text to speech (my chat)", "TTS")
+makeStepper("TTS voice (1-10)", "VoiceNum", 1, 1, 10)
+makeStepper("Music volume", "MusicVolume", 0.5, 0, 10, refreshMusic)
+makeStepper("Wait after asking (s)", "WaitAfterAsk", 1, 3, 60)
+makeStepper("Distance in front", "FrontDistance", 1, 2, 12)
+makeStepper("TP spam per frame", "TPBurst", 5, 1, 100)
+makeStepper("TP lead ms (0 = auto)", "LeadMs", 10, 0, 500)
+makeStepper("Min players to hop to", "MinPlayers", 1, 1, 30)
 
 
+uiOnStart = function()
+    startBtn.Text = "Stop"
+    startBtn.BackgroundColor3 = THEME.bad
+    dot.BackgroundColor3 = THEME.good
+    setStatus("Starting")
+    logLine("Bot started")
+end
 
+local function startBot()
+    S.userStopped = false
+    startCore()
+end
 
+local function stopBot()
+    S.running = false
+    S.userStopped = true
+    S.lockTarget = nil
+    startBtn.Text = "Start"
+    startBtn.BackgroundColor3 = THEME.good
+    dot.BackgroundColor3 = THEME.bad
+    setStatus("Idle")
+    setTarget("none")
+    logLine("Bot stopped")
+end
 
+startBtn.MouseButton1Click:Connect(function()
+    if S.running then stopBot() else startBot() end
+end)
 
+hopBtn.MouseButton1Click:Connect(function()
+    task.spawn(serverHop)
+end)
 
+local minimized = false
+minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    body.Visible = not minimized
+    TweenService:Create(main, TweenInfo.new(0.2), {Size = UDim2.new(0, 310, 0, minimized and 44 or FULL_H)}):Play()
+end)
 
+local dragging, dragStart, startPos
+track(header.InputBegan:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = i.Position
+        startPos = main.Position
+        i.Changed:Connect(function()
+            if i.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end))
+track(UserInputService.InputChanged:Connect(function(i)
+    if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+        local d = i.Position - dragStart
+        main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+    end
+end))
+track(UserInputService.InputBegan:Connect(function(i, gp)
+    if not gp and i.KeyCode == Enum.KeyCode.RightShift then
+        main.Visible = not main.Visible
+    end
+end))
 
+local bubble = new("TextButton", {
+    Size = UDim2.new(0, 42, 0, 42),
+    AnchorPoint = Vector2.new(1, 0),
+    Position = UDim2.new(1, -10, 0, 70),
+    BackgroundColor3 = THEME.accent,
+    Text = "DB",
+    TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    ZIndex = 10,
+}, gui)
+corner(bubble, 21)
+bubble.MouseButton1Click:Connect(function()
+    main.Visible = not main.Visible
+end)
 
+local Bot = {}
+function Bot:Destroy(userClosed)
+    if userClosed and writefile then pcall(writefile, OFF_FILE, "1") end
+    S.running = false
+    S.alive = false
+    S.lockTarget = nil
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    GRP.cleanup()
+    OWN.cleanup()
+    saveStats()
+    for _, o in ipairs({bgMusic}) do pcall(function() o:Destroy() end) end
+    for _, o in ipairs(beepPool) do pcall(function() o:Destroy() end) end
+    clearVoice(localCard)
+    clearVoice(targetCard)
+    for _, o in ipairs({ttsInst, ttsOut, ttsWire}) do pcall(function() o:Destroy() end) end
+    pcall(function() RunService:Set3dRenderingEnabled(true) end)
+    pcall(function() blackGui:Destroy() end)
+    pcall(function() fxGui:Destroy() end)
+    pcall(function() gui:Destroy() end)
+end
+if getgenv then getgenv().DonationBot = Bot end
 
---STOP SCROLLING NIGGER
+closeBtn.MouseButton1Click:Connect(function() Bot:Destroy(true) end)
 
-
-
-
-
-
-
-
-
-
-
-
-local _0x0,_0x1,_0x2,_0x3,_0x4,_0x5,_0x6,_0x7,_0x8,_0x9,_0xa,_0xb,_0x2d9,_0xc,_0xd,_0xe,_0xf,_0x10,_0x11,_0x12,_0x13,_0x14,_0x18,_0x19,_0x1a,_0x1b,_0x1d,_0x1e,_0x2df,_0x1f,_0x20,_0x2e0,_0x21,_0x2e1,_0x22,_0x23,_0x24,_0x25,_0x2e2,_0x26,_0x27,_0x28,_0x29,_0x2b,_0x2c,_0x2d,_0x2e5,_0x2e,_0x2f,_0x30,_0x2e7,_0x31,_0x32,_0x33,_0x34,_0x35,_0x37,_0x38,_0x2e8,_0x3b,_0x3d,_0x2e9,_0x3f,_0x42,_0x46,_0x47,_0x2ea,_0x2ee,_0x94,_0x97,_0x98,_0x99,_0x9a,_0x9b,_0x9c,_0x9f,_0xa1,_0xa8,_0xad,_0x2f4,_0xae,_0xaf,_0xb0,_0xb1,_0xb2,_0xb3,_0xb4,_0xb5,_0xb7,_0xb8,_0xb9,_0xba,_0xbb,_0xbc,_0xc1,_0x2f8,_0xc5,_0xc6,_0xc9,_0xca,_0xd2,_0xd3,_0xd9,_0xda,_0xde,_0x2fe,_0xe0,_0xe5,_0xe7,_0xe8,_0xea,_0x301,_0xf1,_0xf4,_0x302,_0xf6,_0xfb,_0xfe,_0xff,_0x303,_0x100,_0x101,_0x104,_0x105,_0x106,_0x107,_0x305,_0x307,_0x108,_0x109,_0x10a,_0x10b,_0x10c,_0x10d,_0x10e,_0x309,_0x116,_0x118,_0x30a,_0x30b,_0x119,_0x11a,_0x11c,_0x30c,_0x11d,_0x120,_0x121,_0x122,_0x124,_0x127,_0x30e,_0x135,_0x30f,_0x136,_0x137,_0x138,_0x139,_0x13e,_0x13f,_0x143,_0x145,_0x147,_0x312,_0x148,_0x14e,_0x14f,_0x150,_0x151,_0x315,_0x153,_0x316,_0x317,_0x154,_0x155,_0x156,_0xee,_0x319,_0x157,_0x158,_0x159,_0x31a,_0x15a,_0x15b,_0x15c,_0x31b,_0x15e,_0x15f,_0x31c,_0x161,_0x162,_0x31d,_0x163,_0x164,_0x31e,_0x165,_0x166,_0x167,_0x320,_0x169,_0x16a,_0x322,_0x16b,_0x16c,_0x325,_0x16d,_0x16e,_0x16f,_0x170,_0x32a,_0x175,_0x17d,_0x17e,_0x17f,_0x32c,_0x32e,_0x332,_0x333,_0x180,_0x181,_0x182,_0x183,_0x184,_0x185,_0x12b,_0x187;local _0x38a=1;while true do if _0x38a == 2489 then if false then local _0x326=nil end;_0x38a=2494 elseif _0x38a == 2277 then _0x104(_0x164,16 + 19 - 25);_0x38a=2283 elseif _0x38a == 2017 then _0x316=(53 + 0) * 1;_0x38a=2025 elseif _0x38a == 1460 then if false then local _0x304=nil end;_0x38a=1465 elseif _0x38a == 2979 then _0x104(_0x12b,10 + 30 - 19);_0x38a=2987 elseif _0x38a == 2333 then _0x24=function() if _0x19.gameStat then _0x165.Text=__0x38bd(1) .. tostring(_0x19.gameStat.Value) end end;_0x38a=2340 elseif _0x38a == 2182 then _0x15c=_0x101(__0x38bd(2),{Size=UDim2.new(2 - 1,-(18 + 2),1 - 1,49 + 8 - 39),Position=UDim2.new(1 - 1,7 + 3,1 - 1,10 * 5 + 0),BackgroundTransparency=2 - 1,Text=__0x38bd(3),TextColor3=_0x100.sub,Font=Enum.Font.Gotham,TextSize=5 + 6,TextXAlignment=Enum.TextXAlignment.Left},_0x159);_0x38a=2188 elseif _0x38a == 1395 then _0x303=(72 + 0) * 1;_0x38a=1405 elseif _0x38a == 212 then _0x14=function() local _0x33a=5;while true do if _0x33a == 5 then if not (isfile and readfile and isfile(_0xf)) then local _0x18a=math.random() * 0;return end;_0x33a=11 elseif _0x33a == 15 then if false then local _0x18b=nil end;_0x33a=39 elseif _0x33a == 11 then pcall(function() local _0x15=_0x4:JSONDecode(readfile(_0xf));for _0x16,_0x17 in pairs(_0x15) do if _0x12[_0x16] ~= nil and type(_0x12[_0x16]) == type(_0x17) and _0x16 ~= __0x38bd(4) then _0x12[_0x16]=_0x17 end end end);_0x33a=15 else break end end end;_0x38a=221 elseif _0x38a == 389 then _0x28=function()  end;_0x38a=397 elseif _0x38a == 1415 then _0x101=function(_0x102,_0x6d,_0x103) local _0x72;local _0x371=2;while true do if _0x371 == 26 then return _0x72 elseif _0x371 == 10 then for _0x16,_0x17 in pairs(_0x6d) do _0x72[_0x16]=_0x17;if 1 > 2 then local _0x28e=nil end end;_0x371=16 elseif _0x371 == 2 then _0x72=Instance.new(_0x102);_0x371=10 elseif _0x371 == 16 then _0x72.Parent=_0x103;_0x371=26 else break end end end;_0x38a=1423 elseif _0x38a == 57 then _0x6=game:GetService(__0x38bd(5));_0x38a=65 elseif _0x38a == 2461 then _0x325=math.random() * 0;_0x38a=2466 elseif _0x38a == 835 then _0x98=function() return _0xb.Character end;_0x38a=844 elseif _0x38a == 1269 then _0xe5=function() local _0x15,_0x74;local _0x368=1;while true do if _0x368 == 22 then _0x74=os.time();_0x368=31 elseif _0x368 == 19 then if isfile and readfile and isfile(_0x10) then pcall(function() _0x15=_0x4:JSONDecode(readfile(_0x10)) end);do local _0x256=843 end end;_0x368=22 elseif _0x368 == 1 then _0x15={};_0x368=11 elseif _0x368 == 31 then for _0xe6,_0x50 in pairs(_0x15) do if type(_0x50) ~= __0x38bd(6) or _0x74 - _0x50 > 1746 + 55 - 1 then if 1 > 2 then local _0x257=nil end;_0x15[_0xe6]=nil end;local _0x258=(65 + 0) * 1 end;_0x368=40 elseif _0x368 == 11 then if 1 > 2 then local _0x259=nil end;_0x368=19 elseif _0x368 == 40 then return _0x15 else break end end end;_0x38a=1277 elseif _0x38a == 1962 then _0x104(_0x14f,11 + 14 - 13);_0x38a=1970 elseif _0x38a == 633 then function _0x47.loadInfo() local _0x52,_0x53;local _0x346=3;while true do if _0x346 == 8 then _0x52,_0x53=pcall(function() return game:GetService(__0x38bd(7)):GetGroupInfoAsync(_0x47.id) end);_0x346=18 elseif _0x346 == 31 then return nil elseif _0x346 == 3 then if _0x47.info then return _0x47.info end;_0x346=8 elseif _0x346 == 18 then do local _0x1af=791 end;_0x346=22 elseif _0x346 == 22 then if _0x52 and _0x53 then _0x47.info=_0x53;_0x47.ownerId=type(_0x53.Owner) == __0x38bd(8) and _0x53.Owner.Id or nil;return _0x53 end;_0x346=31 else break end end end;_0x38a=642 elseif _0x38a == 295 then _0x1f=function() local _0x18e;local _0x33d=5;while true do if _0x33d == 18 then _0x18e=(93 + 0) * 1;_0x33d=33 elseif _0x33d == 10 then pcall(function() local _0x15=_0x4:JSONDecode(readfile(_0x1d));_0x19.asked=tonumber(_0x15.asked) or 1 - 1;_0x19.donations=tonumber(_0x15.donations) or 1 - 1;_0x19.raised=tonumber(_0x15.raised) or 1 - 1;_0x19.totalBase=tonumber(_0x15.seconds) or 1 - 1;if type(_0x15.history) == __0x38bd(9) then _0x19.history=_0x15.history end end);_0x33d=18 elseif _0x33d == 5 then if not (isfile and readfile and isfile(_0x1d)) then return end;_0x33d=10 else break end end end;_0x38a=302 elseif _0x38a == 72 then _0x8=game:GetService(__0x38bd(10));_0x38a=81 elseif _0x38a == 256 then _0x19={running=false,alive=true,lockTarget=nil,visited={},asked=1 - 1,donations=1 - 1,raised=1 - 1,pending=nil,lastDonation=-(76 + 43 - 19),noCharRetries=1 - 1,hopping=false,started=os.clock(),totalBase=1 - 1,history={},gameStat=nil};_0x38a=261 elseif _0x38a == 1900 then _0x312=math.random() * 0;_0x38a=1906 elseif _0x38a == 2004 then _0x101(__0x38bd(11),{Color=Color3.fromRGB(7 + 48,15 + 57 - 17,12 + 63),Thickness=2 - 1},_0x14f);_0x38a=2013 elseif _0x38a == 310 then _0x20=function()  end;_0x38a=320 elseif _0x38a == 646 then function _0x47.legPart(_0x1c) local _0x348=2;while true do if _0x348 == 2 then if not _0x1c then return nil end;_0x348=11 elseif _0x348 == 11 then if false then local _0x1b5=nil end;_0x348=17 elseif _0x348 == 17 then return _0x1c:FindFirstChild(__0x38bd(12)) or _0x1c:FindFirstChild(__0x38bd(13)) or _0x1c:FindFirstChild(__0x38bd(14)) or _0x1c:FindFirstChild(__0x38bd(15)) else break end end end;_0x38a=653 elseif _0x38a == 1376 then _0xfe=function()  end;_0x38a=1384 elseif _0x38a == 1802 then _0x30f=(52 + 0) * 1;_0x38a=1809 elseif _0x38a == 1979 then _0x151=function() local _0x2b7,_0x125,_0x126,_0x152;local _0x37f=1;while true do if _0x37f == 25 then _0x152=math.min((_0x126.X - (1 * 9 + 7)) / (155 * 2 + 0),(_0x126.Y - (8 * 8 + 6)) / _0x14e);_0x37f=30 elseif _0x37f == 1 then _0x2b7=(90 + 0) * 1;_0x37f=10 elseif _0x37f == 10 then _0x125=workspace.CurrentCamera;_0x37f=17 elseif _0x37f == 30 then _0x150.Scale=math.clamp(_0x152,0.45,2 - 1);_0x37f=46 elseif _0x37f == 17 then _0x126=_0x125 and _0x125.ViewportSize or Vector2.new(334 + 953 - 7,548 + 172);_0x37f=25 else break end end end;_0x38a=1984 elseif _0x38a == 2809 then do local _0x331=732 end;_0x38a=2819 elseif _0x38a == 942 then task.spawn(function() while _0x19.alive do if _0x12.Music and _0xad and not _0xad.IsPlaying then pcall(function() _0xad:Play() end) end;task.wait(10 + 14 - 21) end end);_0x38a=947 elseif _0x38a == 1370 then _0xfb=function() local _0x36f=2;while true do if _0x36f == 2 then while _0x19.running and _0x19.alive do _0x9f();if _0x19.pending then _0xf4() end;local _0xc2,_0xf2=_0xf1();if false then local _0x28a=nil end;if not _0xc2 then _0x19.lockTarget=nil;local _0x285=(12 + 0) * 1;if _0xf2 > 1 - 1 and _0x19.noCharRetries < 2 + 3 then _0x19.noCharRetries=_0x19.noCharRetries + (2 - 1);_0x20(__0x38bd(16));if false then local _0x281=nil end;task.wait(2 + 2 - 2) elseif _0x12.AutoHop then do local _0x282=126 end;_0x21(__0x38bd(17));_0x20(__0x38bd(18));local _0x283=math.random() * 0;_0xea();local _0x284=(96 + 0) * 1;task.wait(6 + 19) else _0x21(__0x38bd(19));_0x20(__0x38bd(20));task.wait(1 + 2) end else do local _0x286=592 end;_0x19.noCharRetries=1 - 1;_0x19.visited[_0xc2.UserId]=true;_0x19.asked=_0x19.asked + (2 - 1);local _0x287=(69 + 0) * 1;_0x22();_0x19.lockTarget=_0xc2;local _0xfc=_0xc2.MembershipType == Enum.MembershipType.Premium and __0x38bd(21) or "";_0x21(_0xc2.DisplayName .. _0xfc);_0x20(__0x38bd(22));_0x23(__0x38bd(23) .. _0xc2.DisplayName .. _0xfc);_0x9f();if false then local _0x288=nil end;_0xa1(_0x94(_0xc2));local _0xfd=_0xf6(_0x12.WaitAfterAsk,_0xc2);local _0x289=math.random() * 0;if _0xfd == __0x38bd(24) then _0xf4() end end end;_0x36f=8 elseif _0x36f == 18 then _0x19.lockTarget=nil;_0x36f=35 elseif _0x36f == 8 then if false then local _0x28b=nil end;_0x36f=18 else break end end end;_0x38a=1376 elseif _0x38a == 1363 then _0xf6=function(_0xf7,_0xc2) local _0xf5,_0xf8,_0xf9;local _0x36e=3;while true do if _0x36e == 3 then _0xf5=os.clock();_0x36e=11 elseif _0x36e == 31 then return _0x19.pending and __0x38bd(25) or __0x38bd(26) elseif _0x36e == 18 then _0xf8,_0xf9=1 - 1,false;_0x36e=24 elseif _0x36e == 11 then do local _0x280=484 end;_0x36e=18 elseif _0x36e == 24 then while _0x19.running and _0x19.alive and os.clock() - _0xf5 < _0xf7 do if _0x19.pending then if false then local _0x279=nil end;return __0x38bd(27) end;local _0x27e=(79 + 0) * 1;if not _0xc2.Parent then local _0x27a=(92 + 0) * 1;return __0x38bd(28) end;local _0xfa=os.clock() - _0xf5;if _0x12.FollowUp and not _0xf9 and _0xfa > _0xf7 * 0.55 then _0xf9=true;local _0x27b=(4 + 0) * 1;_0xa1(_0x3b(_0x29(_0x30))) end;if os.clock() - _0xf8 > 15 + 12 - 25 then if false then local _0x27c=nil end;_0x9f();_0xf8=os.clock();if 1 > 2 then local _0x27d=nil end end;do local _0x27f=543 end;_0x20(__0x38bd(29):format(math.ceil(_0xf7 - _0xfa)));task.wait(0.1) end;_0x36e=31 else break end end end;_0x38a=1370 elseif _0x38a == 1178 then _0xd3=function(_0x93) local _0x364=3;while true do if _0x364 == 3 then _0x93=_0x93:lower();_0x364=11 elseif _0x364 == 11 then for _0x41,_0x87 in ipairs(_0xd2) do if _0x93:find(_0x87,2 - 1,true) then return true end;local _0x24c=(13 + 0) * 1 end;_0x364=15 elseif _0x364 == 15 then return false else break end end end;_0x38a=1186 elseif _0x38a == 592 then function _0x47.trim(_0x48) return _0x48:gsub(_0x47.BADGE,""):gsub(__0x38bd(30),""):gsub(__0x38bd(31),"") end;_0x38a=596 elseif _0x38a == 1620 then _0x10d=1 - 1;_0x38a=1628 elseif _0x38a == 904 then _0xa8=function() local _0x69,_0x233,_0xa9,_0xaa;local _0x35b=2;while true do if _0x35b == 26 then if not _0x69 then return nil end;_0x35b=31 elseif _0x35b == 12 then _0x69=_0x99(_0x98());_0x35b=17 elseif _0x35b == 44 then return _0xa9 elseif _0x35b == 39 then for _0x41,_0x39 in ipairs(_0x0:GetPlayers()) do local _0x230=math.random() * 0;if _0x39 ~= _0xb then local _0xab=_0x99(_0x39.Character);if _0xab then local _0xac=_0xab.Position - _0x69.Position.Magnitude;if false then local _0x22f=nil end;if _0xac < _0xaa then _0xa9,_0xaa=_0x39,_0xac end end end;do local _0x231=93 end end;_0x35b=44 elseif _0x35b == 31 then _0xa9,_0xaa=nil,math.huge;_0x35b=39 elseif _0x35b == 2 then if 1 > 2 then local _0x232=nil end;_0x35b=12 elseif _0x35b == 17 then _0x233=math.random() * 0;_0x35b=26 else break end end end;_0x38a=912 elseif _0x38a == 463 then _0x30={__0x38bd(32),__0x38bd(33),__0x38bd(34),__0x38bd(35),__0x38bd(36)};_0x38a=472 elseif _0x38a == 2819 then _0x175(__0x38bd(37),__0x38bd(38),2 - 1,3 + 0,15 * 4 + 0);_0x38a=2822 elseif _0x38a == 2987 then _0x12b.MouseButton1Click:Connect(function() _0x14f.Visible=not _0x14f.Visible end);_0x38a=2990 elseif _0x38a == 2655 then do local _0x32d=462 end;_0x38a=2665 elseif _0x38a == 102 then if false then local _0x2d8=nil end;_0x38a=106 elseif _0x38a == 515 then _0x37=function(_0x36) return table.find(_0x34,_0x36:lower()) ~= nil end;_0x38a=521 elseif _0x38a == 1857 then _0x143=function(_0x60,_0x85) local _0x2b0;local _0x37c=5;while true do if _0x37c == 5 then _0x85=_0xc9(_0x85);_0x37c=9 elseif _0x37c == 36 then do local _0x2b1=674 end;_0x37c=44 elseif _0x37c == 52 then if #_0x60.queue >= 1 + 2 then table.remove(_0x60.queue,2 - 1) end;_0x37c=59 elseif _0x37c == 72 then _0x13f(_0x60);_0x37c=90 elseif _0x37c == 66 then table.insert(_0x60.queue,_0x85);_0x37c=72 elseif _0x37c == 44 then if (utf8.len(_0x85) or #_0x85) > 137 + 33 - 30 then local _0x144=utf8.offset(_0x85,101 + 64 - 27);_0x85=(_0x144 and _0x85:sub(2 - 1,_0x144 - (2 - 1)) or _0x85:sub(2 - 1,136 + 1)) .. __0x38bd(39) end;_0x37c=52 elseif _0x37c == 9 then _0x2b0=(43 + 0) * 1;_0x37c=19 elseif _0x37c == 22 then _0x85=_0x85:match(__0x38bd(40)) or "";_0x37c=30 elseif _0x37c == 30 then if #_0x85 == 1 - 1 then return end;_0x37c=36 elseif _0x37c == 19 then _0x85=_0x85:gsub(__0x38bd(41),__0x38bd(42));_0x37c=22 elseif _0x37c == 59 then if false then local _0x2b2=nil end;_0x37c=66 else break end end end;_0x38a=1864 elseif _0x38a == 397 then if false then local _0x2e3=nil end;_0x38a=404 elseif _0x38a == 2258 then _0x31d=math.random() * 0;_0x38a=2262 elseif _0x38a == 1068 then _0x1b(_0x1.Stepped:Connect(_0xc5));_0x38a=1074 elseif _0x38a == 2516 then _0x23=function(_0x50) table.insert(_0x16f,os.date(__0x38bd(43)) .. __0x38bd(44) .. _0x50);if #_0x16f > 3 * 2 + 0 then table.remove(_0x16f,2 - 1) end;_0x16e.Text=table.concat(_0x16f,__0x38bd(45)) end;_0x38a=2522 elseif _0x38a == 2090 then _0x156=_0x101(__0x38bd(46),{Size=UDim2.new(1 - 1,9 + 20 - 3,1 - 1,8 * 3 + 2),Position=UDim2.new(2 - 1,-(2 + 34),0.5,-(11 + 2)),BackgroundColor3=_0x100.bad,Text=__0x38bd(47),TextColor3=Color3.new(2 - 1,2 - 1,2 - 1),Font=Enum.Font.GothamBold,TextSize=8 + 4},_0x153);_0x38a=2098 elseif _0x38a == 2740 then do local _0x32f=76 end;_0x38a=2747 elseif _0x38a == 3041 then _0xb3();_0x38a=3048 elseif _0x38a == 2766 then _0x170(__0x38bd(48),__0x38bd(49),function(_0x174) _0x11c.Visible=_0x174 end);_0x38a=2774 elseif _0x38a == 1881 then do local _0x311=297 end;_0x38a=1888 elseif _0x38a == 1984 then _0x151();_0x38a=1991 elseif _0x38a == 1405 then task.delay(1 + 5,function() if _0x19.alive and _0x12.AutoStart and not _0x19.running and not _0x19.userStopped then _0xff() end end);_0x38a=1411 elseif _0x38a == 1683 then _0x30b=math.random() * 0;_0x38a=1690 elseif _0x38a == 1292 then _0xe8=function() local _0xe9,_0x6e;local _0x36a=3;while true do if _0x36a == 3 then _0xe9=queue_on_teleport or syn and syn.queue_on_teleport or fluxus and fluxus.queue_on_teleport;_0x36a=10 elseif _0x36a == 19 then if 1 > 2 then local _0x25e=nil end;_0x36a=23 elseif _0x36a == 23 then _0x6e=nil;_0x36a=30 elseif _0x36a == 30 then if 1 > 2 then local _0x25f=nil end;_0x36a=36 elseif _0x36a == 44 then if _0x6e then local _0x25d=math.random() * 0;pcall(_0xe9,__0x38bd(50):format(_0xe,_0x6e)) end;_0x36a=63 elseif _0x36a == 36 then if _0x12.ScriptURL ~= "" then _0x6e=__0x38bd(51):format(_0x12.ScriptURL) elseif isfile and isfile(_0xd) then if false then local _0x25c=nil end;_0x6e=__0x38bd(52):format(_0xd) end;_0x36a=44 elseif _0x36a == 10 then if not _0xe9 then return end;_0x36a=19 else break end end end;_0x38a=1297 elseif _0x38a == 2046 then _0x154=_0x101(__0x38bd(53),{Size=UDim2.new(1 - 1,18 + 32 - 42,1 - 1,4 + 4),Position=UDim2.new(1 - 1,4 * 3 + 2,0.5,-(13 + 19 - 28)),BackgroundColor3=_0x100.bad,BorderSizePixel=1 - 1},_0x153);_0x38a=2053 elseif _0x38a == 2137 then _0x158=function() local _0x2b8;local _0x380=4;while true do if _0x380 == 17 then return _0x157 elseif _0x380 == 4 then _0x157=_0x157 + (2 - 1);_0x380=11 elseif _0x380 == 11 then _0x2b8=math.random() * 0;_0x380=17 else break end end end;_0x38a=2144 elseif _0x38a == 2899 then _0x169.MouseButton1Click:Connect(function() if _0x19.running then _0x181() else _0x180() end end);_0x38a=2907 elseif _0x38a == 2262 then _0x163=_0x15f(__0x38bd(54),1 + 2);_0x38a=2271 elseif _0x38a == 1796 then _0x135=_0x127(0.2,_0x100.accent,1.5,1 - 1);_0x38a=1802 elseif _0x38a == 642 then function _0x47.playerData(_0x39) local _0x54,_0x55,_0x56,_0x57,_0x58,_0x1b4;local _0x347=2;while true do if _0x347 == 43 then _0x57,_0x58=pcall(function() return _0x39:GetRoleInGroup(_0x47.id) end);_0x347=50 elseif _0x347 == 23 then if false then local _0x1b1=nil end;_0x347=33 elseif _0x347 == 2 then if 1 > 2 then local _0x1b0=nil end;_0x347=10 elseif _0x347 == 16 then if not (_0x54 and _0x55) then return nil end;_0x347=23 elseif _0x347 == 57 then if _0x57 and type(_0x58) == __0x38bd(55) and _0x58 ~= "" and _0x58 ~= __0x38bd(56) then _0x56=_0x58 end;_0x347=68 elseif _0x347 == 10 then _0x54,_0x55=pcall(function() return _0x39:IsInGroup(_0x47.id) end);_0x347=16 elseif _0x347 == 39 then do local _0x1b2=431 end;_0x347=43 elseif _0x347 == 33 then _0x56=__0x38bd(57);_0x347=39 elseif _0x347 == 68 then _0x1b4=math.random() * 0;_0x347=72 elseif _0x347 == 72 then return {role=_0x56,owner=_0x47.ownerId ~= nil and _0x47.ownerId == _0x39.UserId} elseif _0x347 == 50 then if false then local _0x1b3=nil end;_0x347=57 else break end end end;_0x38a=646 elseif _0x38a == 691 then function _0x47.restoreBoards() do local _0x1d0=836 end;for _0x6c,_0x53 in pairs(_0x47.boardLabels) do pcall(function() _0x6c.RichText=_0x53.rich;_0x6c.Text=_0x53.text end);_0x47.boardLabels[_0x6c]=nil;local _0x1cf=math.random() * 0 end end;_0x38a=698 elseif _0x38a == 1017 then if 1 > 2 then local _0x2f7=nil end;_0x38a=1026 elseif _0x38a == 1136 then _0x1b(_0xb.Idled:Connect(function() pcall(function() _0xa:CaptureController();_0xa:ClickButton2(Vector2.new()) end) end));_0x38a=1145 elseif _0x38a == 2868 then _0xfe=function() _0x169.Text=__0x38bd(58);_0x169.BackgroundColor3=_0x100.bad;_0x154.BackgroundColor3=_0x100.good;_0x20(__0x38bd(59));_0x23(__0x38bd(60)) end;_0x38a=2875 elseif _0x38a == 1285 then if false then local _0x2ff=nil end;_0x38a=1292 elseif _0x38a == 1297 then if delfile and isfile and isfile(_0xe) then if false then local _0x260=nil end;pcall(delfile,_0xe) end;_0x38a=1304 elseif _0x38a == 884 then _0x9f=function() local _0x1c,_0x59,_0xa0;local _0x359=1;while true do if _0x359 == 36 then if _0xa0 and _0x59 and _0xa0.Parent ~= _0x1c then do local _0x225=417 end;pcall(function() _0x59:EquipTool(_0xa0) end) end;_0x359=54 elseif _0x359 == 29 then _0xa0=_0x9c();_0x359=36 elseif _0x359 == 18 then _0x59=_0x9a(_0x1c);_0x359=26 elseif _0x359 == 26 then if 1 > 2 then local _0x227=nil end;_0x359=29 elseif _0x359 == 1 then _0x1c=_0x98();_0x359=11 elseif _0x359 == 11 then do local _0x226=833 end;_0x359=18 else break end end end;_0x38a=890 elseif _0x38a == 586 then function _0x47.esc(_0x48) return tostring(_0x48):gsub(__0x38bd(61),__0x38bd(62)):gsub(__0x38bd(63),__0x38bd(64)):gsub(__0x38bd(65),__0x38bd(66)) end;_0x38a=592 elseif _0x38a == 991 then _0x28=function(_0x85) _0x85=tostring(_0x85):gsub(__0x38bd(67),"");if #_0x85 == 1 - 1 then return end;local _0xb6=_0x85:lower();local _0x74=os.clock();if _0xb5[_0xb6] and _0x74 - _0xb5[_0xb6] < 5 + 5 then return end;_0xb5[_0xb6]=_0x74;for _0x16,_0x50 in pairs(_0xb5) do if _0x74 - _0x50 > 12 + 8 then _0xb5[_0x16]=nil end end;_0x27(__0x38bd(68),_0x85);_0xb4(_0x85) end;_0x38a=996 elseif _0x38a == 788 then _0x1b(_0x0.PlayerAdded:Connect(function(_0x39) if _0x47.inKeystone and _0x47.info then _0x47.attach(_0x39) end end));_0x38a=794 elseif _0x38a == 1951 then _0x14f=_0x101(__0x38bd(69),{Size=UDim2.new(1 - 1,96 + 225 - 11,1 - 1,_0x14e),AnchorPoint=Vector2.new(0.5,1 - 1),Position=UDim2.new(0.5,1 - 1,1 - 1,61 + 11 - 44),BackgroundColor3=_0x100.bg,BorderSizePixel=1 - 1,ClipsDescendants=true},_0x107);_0x38a=1954 elseif _0x38a == 1044 then _0xc1=function() local _0xc2,_0x69,_0xab,_0x23c,_0xc3,_0xc4,_0xbf;local _0x360=1;while true do if _0x360 == 99 then if false then local _0x23d=nil end;_0x360=110 elseif _0x360 == 94 then _0x69.AssemblyLinearVelocity=_0xc3;_0x360=99 elseif _0x360 == 110 then _0x69.AssemblyAngularVelocity=Vector3.zero;_0x360=127 elseif _0x360 == 23 then _0x69=_0x99(_0x98());_0x360=31 elseif _0x360 == 9 then if not _0xc2 then return end;_0x360=15 elseif _0x360 == 38 then if not _0x69 or not _0xab then return end;_0x360=44 elseif _0x360 == 1 then _0xc2=_0x19.lockTarget;_0x360=9 elseif _0x360 == 58 then if _0xc3.Magnitude < 2 - 1 then _0xc3=_0xb8 end;_0x360=65 elseif _0x360 == 78 then _0xbf=_0xc4 + _0xab.CFrame.LookVector * _0x12.FrontDistance;_0x360=85 elseif _0x360 == 50 then _0xc3=_0xab.AssemblyLinearVelocity;_0x360=58 elseif _0x360 == 15 then if 1 > 2 then local _0x23b=nil end;_0x360=23 elseif _0x360 == 85 then _0x69.CFrame=CFrame.lookAt(_0xbf,Vector3.new(_0xc4.X,_0xbf.Y,_0xc4.Z));_0x360=94 elseif _0x360 == 65 then if _0xc3.Magnitude > 71 + 19 then if false then local _0x239=nil end;_0xc3=_0xc3.Unit * (22 + 68);do local _0x23a=852 end end;_0x360=72 elseif _0x360 == 72 then _0xc4=_0xab.Position + _0xc3 * _0xbb;_0x360=78 elseif _0x360 == 31 then _0xab=_0x99(_0xc2.Character);_0x360=38 elseif _0x360 == 44 then _0x23c=math.random() * 0;_0x360=50 else break end end end;_0x38a=1053 elseif _0x38a == 1576 then _0x109=__0x38bd(70);_0x38a=1587 elseif _0x38a == 757 then _0x2ee=math.random() * 0;_0x38a=764 elseif _0x38a == 2160 then _0x31a=math.random() * 0;_0x38a=2166 elseif _0x38a == 180 then _0x11=1845341094;_0x38a=183 elseif _0x38a == 918 then _0x2f4=math.random() * 0;_0x38a=929 elseif _0x38a == 1768 then if false then local _0x30d=nil end;_0x38a=1774 elseif _0x38a == 3019 then if getgenv then getgenv().DonationBot=_0x187 end;_0x38a=3025 elseif _0x38a == 1423 then _0x104=function(_0x72,_0x58) _0x101(__0x38bd(71),{CornerRadius=UDim.new(1 - 1,_0x58 or 6 + 2)},_0x72) end;_0x38a=1432 elseif _0x38a == 561 then _0x42=function(_0x39) local _0x1a2,_0x43;local _0x343=2;while true do if _0x343 == 8 then _0x43=_0x33[_0x12.Mode] or _0x33[2 - 1];_0x343=15 elseif _0x343 == 2 then _0x1a2=(73 + 0) * 1;_0x343=8 elseif _0x343 == 33 then return _0x3b(_0x3d(_0x29(_0x2f),_0x39)) elseif _0x343 == 26 then for _0x41=2 - 1,6 + 4 do if false then local _0x1a1=nil end;local _0x44=_0xc:NextInteger(2 - 1,5 + 0);local _0x3c;if _0x44 == 2 - 1 then if false then local _0x19e=nil end;_0x3c=_0x29(_0x2f) elseif _0x44 == 2 + 0 then _0x3c=_0x29(_0x2e) elseif _0x44 == 17 + 1 - 15 then local _0x19f=math.random() * 0;local _0x45=_0xc:NextNumber() < 0.45 and __0x38bd(72) .. _0x38(_0x39) or "";_0x3c=_0x29(_0x2b) .. _0x45 .. __0x38bd(73) .. _0x29(_0x2c) elseif _0x44 == 1 + 3 then if 1 > 2 then local _0x1a0=nil end;_0x3c=_0x29(_0x2c) .. __0x38bd(74) .. _0x29(_0x2d) else _0x3c=_0x29(_0x2b) .. __0x38bd(75) .. _0x29(_0x2c) end;_0x3c=_0x3b(_0x3d(_0x3c,_0x39));if not _0x37(_0x3c) then _0x35(_0x3c);return _0x3c end end;_0x343=33 elseif _0x343 == 15 then if _0x43.asks then if false then local _0x19d=nil end;return _0x3f(_0x43.asks,_0x43.casual,_0x39) end;_0x343=26 else break end end end;_0x38a=568 elseif _0x38a == 24 then _0x1=game:GetService(__0x38bd(76));_0x38a=32 elseif _0x38a == 1145 then _0xc6=function(_0xc7,_0x3e,_0xc8) local _0x74,_0x244,_0x245;local _0x362=5;while true do if _0x362 == 5 then _0x74=os.clock();_0x362=12 elseif _0x362 == 82 then _0x22();_0x362=89 elseif _0x362 == 89 then _0x25(_0x3e);_0x362=93 elseif _0x362 == 25 then _0x244=(11 + 0) * 1;_0x362=30 elseif _0x362 == 36 then _0x245=(35 + 0) * 1;_0x362=43 elseif _0x362 == 43 then _0x19.donations=_0x19.donations + (2 - 1);_0x362=51 elseif _0x362 == 19 then if _0x74 - _0x19.lastDonation < 5 + 1 then return end;_0x362=25 elseif _0x362 == 12 then if _0x19.pending then if _0xc7 and not _0x19.pending.donor then _0x19.pending.donor=_0xc7 end;if _0x3e and not _0x19.pending.amount then if 1 > 2 then local _0x240=nil end;_0x19.pending.amount=_0x3e;_0x19.raised=_0x19.raised + _0x3e;if 1 > 2 then local _0x241=nil end;_0x22() end;do local _0x242=13 end;return end;_0x362=19 elseif _0x362 == 64 then if 1 > 2 then local _0x246=nil end;_0x362=71 elseif _0x362 == 71 then _0x23(__0x38bd(77) .. (_0x3e and __0x38bd(78) .. _0x3e .. __0x38bd(79) or "") .. __0x38bd(80) .. _0xc8);_0x362=82 elseif _0x362 == 51 then if _0x3e then if 1 > 2 then local _0x243=nil end;_0x19.raised=_0x19.raised + _0x3e end;_0x362=59 elseif _0x362 == 93 then if 1 > 2 then local _0x247=nil end;_0x362=113 elseif _0x362 == 59 then _0x19.pending={amount=_0x3e,donor=_0xc7,time=_0x74,source=_0xc8};_0x362=64 elseif _0x362 == 30 then _0x19.lastDonation=_0x74;_0x362=36 else break end end end;_0x38a=1149 elseif _0x38a == 1097 then do local _0x2f9=817 end;_0x38a=1101 elseif _0x38a == 422 then _0x2c={__0x38bd(81),__0x38bd(82),__0x38bd(83),__0x38bd(84),__0x38bd(85),__0x38bd(86),__0x38bd(87),__0x38bd(88),__0x38bd(89),__0x38bd(90),__0x38bd(91),__0x38bd(92),__0x38bd(93),__0x38bd(94),__0x38bd(95),__0x38bd(96),__0x38bd(97),__0x38bd(98)};_0x38a=431 elseif _0x38a == 1928 then task.spawn(function() local _0x14d=nil;while _0x19.alive do if _0x19.lockTarget ~= _0x14d then _0x14d=_0x19.lockTarget;_0x145(_0x136,_0x14d) end;task.wait(0.1) end end);_0x38a=1936 elseif _0x38a == 2580 then _0x104(_0x17d,2 * 5 + 0);_0x38a=2588 elseif _0x38a == 964 then _0xb3=function() pcall(function() _0xb0=Instance.new(__0x38bd(99));_0xb0.Name=__0x38bd(100);_0xb0.VoiceId=tostring(_0x12.VoiceNum);_0xb0.Parent=_0x9;_0xb1=Instance.new(__0x38bd(101));_0xb1.Name=__0x38bd(102);_0xb1.Parent=_0x9;_0xb2=Instance.new(__0x38bd(103));_0xb2.SourceInstance=_0xb0;_0xb2.TargetInstance=_0xb1;_0xb2.Parent=_0x9 end) end;_0x38a=967 elseif _0x38a == 450 then if false then local _0x2e6=nil end;_0x38a=458 elseif _0x38a == 431 then _0x2d={__0x38bd(104),__0x38bd(105),__0x38bd(106),__0x38bd(107),__0x38bd(108),__0x38bd(109),__0x38bd(110),__0x38bd(111),__0x38bd(112),__0x38bd(113)};_0x38a=435 elseif _0x38a == 1107 then task.spawn(function() while _0x19.alive do if _0x19.lockTarget then _0xc5();task.wait() else task.wait(0.1) end end end);_0x38a=1118 elseif _0x38a == 354 then _0x24=function()  end;_0x38a=362 elseif _0x38a == 1613 then _0x10c={Color3.fromRGB(31 + 47 - 6,110 * 2 + 0,12 * 10 + 0),Color3.fromRGB(158 + 104 - 7,77 + 164 - 27,2 * 5 + 0),Color3.fromRGB(40 * 3 + 0,42 * 6 + 3,39 + 151 - 30),Color3.fromRGB(125 + 130,27 + 230 - 2,153 + 102)};_0x38a=1620 elseif _0x38a == 1774 then _0x124=function() local _0x125,_0x126;local _0x376=3;while true do if _0x376 == 3 then _0x125=workspace.CurrentCamera;_0x376=12 elseif _0x376 == 16 then return math.clamp(math.min(_0x126.X / (145 + 337 - 2),_0x126.Y / (327 + 3)),0.5,1.2) elseif _0x376 == 12 then _0x126=_0x125 and _0x125.ViewportSize or Vector2.new(315 + 965,102 * 7 + 6);_0x376=16 else break end end end;_0x38a=1780 elseif _0x38a == 2206 then _0x31b=math.random() * 0;_0x38a=2215 elseif _0x38a == 88 then if 1 > 2 then local _0x2d7=nil end;_0x38a=95 elseif _0x38a == 166 then _0x10=__0x38bd(114);_0x38a=170 elseif _0x38a == 1741 then for _0x4c=2 - 1,5 + 23 do do local _0x29f=570 end;local _0x11e=_0xc:NextInteger(1 + 1,27 + 20 - 43);local _0x11f=_0x101(__0x38bd(115),{Size=UDim2.new(1 - 1,_0x11e,1 - 1,_0x11e),Position=UDim2.new(_0xc:NextNumber(),1 - 1,_0xc:NextNumber(),1 - 1),BackgroundColor3=Color3.new(2 - 1,2 - 1,2 - 1),BackgroundTransparency=2 - 1,BorderSizePixel=1 - 1},_0x11c);_0x104(_0x11f,1 + 1);_0x11d[_0x4c]={obj=_0x11f,speed=_0xc:NextNumber(0.6,2.2),phase=_0xc:NextNumber(1 - 1,6.28)};if 1 > 2 then local _0x2a0=nil end end;_0x38a=1746 elseif _0x38a == 46 then _0x4=game:GetService(__0x38bd(116));_0x38a=51 elseif _0x38a == 617 then function _0x47.seq(_0x4a,_0x4e) local _0x4f;local _0x345=4;while true do if _0x345 == 17 then for _0x4c=1 - 1,3 + 1 do local _0x1aa=(74 + 0) * 1;local _0x50=_0x4c / (1 + 3);local _0x51;local _0x1ab=(75 + 0) * 1;if _0x4e then _0x51=(_0x4a + _0x50 * 0.5) % (2 - 1) else do local _0x1a9=625 end;_0x51=0.56 + 0.2 * (0.5 + 0.5 * math.sin((_0x4a + _0x50 * 0.5) * math.pi * (20 + 30 - 48))) end;do local _0x1ac=629 end;_0x4f[#_0x4f + (2 - 1)]=ColorSequenceKeypoint.new(_0x50,Color3.fromHSV(_0x51,_0x4e and 0.65 or 0.55,2 - 1)) end;_0x345=26 elseif _0x345 == 26 then if false then local _0x1ae=nil end;_0x345=29 elseif _0x345 == 29 then return ColorSequence.new(_0x4f) elseif _0x345 == 4 then if false then local _0x1ad=nil end;_0x345=12 elseif _0x345 == 12 then _0x4f={};_0x345=17 else break end end end;_0x38a=627 elseif _0x38a == 2454 then _0x16c.MouseButton1Click:Connect(function() _0x25(49 + 1);_0x26(__0x38bd(117));_0x27(__0x38bd(118),__0x38bd(119));_0xb4(__0x38bd(120));task.delay(2.5,function() _0x27(__0x38bd(121),__0x38bd(122)) end) end);_0x38a=2461 elseif _0x38a == 65 then _0x7=game:GetService(__0x38bd(123));_0x38a=72 elseif _0x38a == 3034 then _0xae();_0x38a=3041 elseif _0x38a == 1 then if 1 > 2 then local _0x2d5=nil end;_0x38a=9 elseif _0x38a == 1746 then _0x120,_0x121={},1 - 1;_0x38a=1753 elseif _0x38a == 37 then _0x3=game:GetService(__0x38bd(124));_0x38a=46 elseif _0x38a == 2843 then _0x332=(100 + 0) * 1;_0x38a=2854 elseif _0x38a == 2433 then if 1 > 2 then local _0x324=nil end;_0x38a=2441 elseif _0x38a == 249 then do local _0x2de=327 end;_0x38a=256 elseif _0x38a == 1223 then if false then local _0x2fd=nil end;_0x38a=1226 elseif _0x38a == 1101 then _0x1b(_0x1.Heartbeat:Connect(function() _0xc5();if _0x19.lockTarget then _0xb7() end end));_0x38a=1107 elseif _0x38a == 698 then function _0x47.refresh() local _0x1d3;local _0x34e=3;while true do if _0x34e == 12 then for _0x39 in pairs(_0x47.tags) do _0x47.clearTag(_0x39) end;_0x34e=18 elseif _0x34e == 37 then task.spawn(function() if not _0x47.loadInfo() then _0x23(__0x38bd(125) .. _0x47.name .. __0x38bd(126));return end;for _0x41,_0x39 in ipairs(_0x0:GetPlayers()) do _0x47.attach(_0x39) end end);_0x34e=62 elseif _0x34e == 22 then if not (_0x12.GroupTags and _0x47.inKeystone) then _0x47.restoreBoards();local _0x1d2=(43 + 0) * 1;return end;_0x34e=29 elseif _0x34e == 3 then for _0x41,_0x39 in ipairs(_0x0:GetPlayers()) do _0x47.clearTag(_0x39);if 1 > 2 then local _0x1d1=nil end end;_0x34e=12 elseif _0x34e == 18 then _0x1d3=(41 + 0) * 1;_0x34e=22 elseif _0x34e == 29 then do local _0x1d4=829 end;_0x34e=37 else break end end end;_0x38a=705 elseif _0x38a == 2692 then _0x170(__0x38bd(127),__0x38bd(128),function(_0x174) if not _0x174 then local _0x59=_0x9a(_0x98());if _0x59 then pcall(function() _0x59:SetStateEnabled(Enum.HumanoidStateType.Seated,true) end) end end end);_0x38a=2700 elseif _0x38a == 1123 then _0x1b(_0x1.Stepped:Connect(function() if not (_0x19.lockTarget and _0x12.Noclip) then return end;local _0x1c=_0x98();if not _0x1c then return end;for _0x41,_0x39 in ipairs(_0x1c:GetDescendants()) do if _0x39:IsA(__0x38bd(129)) and _0x39.CanCollide then _0x39.CanCollide=false end end end));_0x38a=1129 elseif _0x38a == 1277 then _0xe7=function(_0x15) local _0x369=2;while true do if _0x369 == 17 then if false then local _0x25b=nil end;_0x369=41 elseif _0x369 == 2 then do local _0x25a=206 end;_0x369=12 elseif _0x369 == 12 then if writefile then pcall(function() writefile(_0x10,_0x4:JSONEncode(_0x15)) end) end;_0x369=17 else break end end end;_0x38a=1285 elseif _0x38a == 95 then _0xa=game:GetService(__0x38bd(130));_0x38a=102 elseif _0x38a == 2053 then _0x104(_0x154,4 + 0);_0x38a=2062 elseif _0x38a == 1664 then _0x104(_0x118,3 * 4 + 0);_0x38a=1669 elseif _0x38a == 2403 then _0x16b=_0x101(__0x38bd(131),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,6 * 5 + 0),BackgroundColor3=_0x100.card2,Text=__0x38bd(132),TextColor3=_0x100.sub,Font=Enum.Font.GothamBold,TextSize=4 + 7,LayoutOrder=_0x158()},_0xee);_0x38a=2410 elseif _0x38a == 1558 then pcall(function() _0x108.Parent=_0x7 end);_0x38a=1565 elseif _0x38a == 2944 then _0x1b(_0x153.InputBegan:Connect(function(_0x4c) if _0x4c.UserInputType == Enum.UserInputType.MouseButton1 or _0x4c.UserInputType == Enum.UserInputType.Touch then _0x183=true;_0x184=_0x4c.Position;_0x185=_0x14f.Position;_0x4c.Changed:Connect(function() if _0x4c.UserInputState == Enum.UserInputState.End then _0x183=false end end) end end));_0x38a=2951 elseif _0x38a == 1149 then if 1 > 2 then local _0x2fb=nil end;_0x38a=1157 elseif _0x38a == 1005 then pcall(function() if setfflag then setfflag(__0x38bd(133),__0x38bd(134)) end end);_0x38a=1013 elseif _0x38a == 2628 then _0x17e.MouseButton1Click:Connect(function() _0x12.Mode=_0x12.Mode % #_0x33 + (2 - 1);_0x17f();_0x18();_0x23(__0x38bd(135) .. _0x33[_0x12.Mode].name) end);_0x38a=2635 elseif _0x38a == 366 then _0x2e2=(11 + 0) * 1;_0x38a=374 elseif _0x38a == 1570 then if getgenv then getgenv().DonationBotFX=_0x108 end;_0x38a=1576 elseif _0x38a == 2570 then _0x17d=_0x101(__0x38bd(136),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,13 + 31 - 6),BackgroundColor3=_0x100.card,BorderSizePixel=1 - 1,LayoutOrder=_0x158()},_0xee);_0x38a=2580 elseif _0x38a == 878 then if false then local _0x2f2=nil end;_0x38a=884 elseif _0x38a == 1712 then _0x26=_0x11a;_0x38a=1720 elseif _0x38a == 1753 then for _0x4c=2 - 1,2 + 6 do if 1 > 2 then local _0x2a1=nil end;local _0x88=Instance.new(__0x38bd(137));_0x88.Name=__0x38bd(138);local _0x2a2=math.random() * 0;_0x88.SoundId=__0x38bd(139);_0x88.Volume=_0x12.BeepVolume;_0x88.Parent=_0x9;_0x120[_0x4c]=_0x88 end;_0x38a=1761 elseif _0x38a == 540 then _0x3d=function(_0x3c,_0x39,_0x3e) local _0x198;local _0x341=2;while true do if _0x341 == 23 then return _0x3c elseif _0x341 == 2 then _0x3c=_0x3c:gsub(__0x38bd(140),_0x38(_0x39));_0x341=12 elseif _0x341 == 12 then _0x198=(57 + 0) * 1;_0x341=18 elseif _0x341 == 18 then _0x3c=_0x3c:gsub(__0x38bd(141),tostring(_0x3e or ""));_0x341=23 else break end end end;_0x38a=549 elseif _0x38a == 2188 then _0x20=function(_0x50) _0x15a.Text=_0x50 end;_0x38a=2192 elseif _0x38a == 1646 then _0x118=_0x101(__0x38bd(142),{Size=UDim2.new(0.9,1 - 1,1 - 1,30 + 22),AnchorPoint=Vector2.new(0.5,1 - 1),Position=UDim2.new(0.5,1 - 1,1 - 1,-(9 + 81)),BackgroundColor3=Color3.fromRGB(3 * 5 + 3,14 * 4 + 2,6 * 5 + 4),TextColor3=Color3.new(2 - 1,2 - 1,2 - 1),Font=Enum.Font.GothamBold,TextSize=6 + 11,TextWrapped=true,Text="",ZIndex=1 * 6 + 0},_0x108);_0x38a=1653 elseif _0x38a == 362 then _0x25=function()  end;_0x38a=366 elseif _0x38a == 159 then _0xf=__0x38bd(143);_0x38a=166 elseif _0x38a == 2377 then _0x104(_0x169,10 + 25 - 25);_0x38a=2384 elseif _0x38a == 2854 then _0x175(__0x38bd(144),__0x38bd(145),2 - 1,2 - 1,3 * 10 + 0);_0x38a=2858 elseif _0x38a == 1842 then _0x13e=function(_0x60) local _0x37a=5;while true do if _0x37a == 50 then _0x60.bubbleScale.Scale=1 - 1;_0x37a=57 elseif _0x37a == 15 then _0x60.queue={};_0x37a=22 elseif _0x37a == 46 then if false then local _0x2ad=nil end;_0x37a=50 elseif _0x37a == 5 then _0x60.msgToken=_0x60.msgToken + (2 - 1);_0x37a=10 elseif _0x37a == 57 then _0x60.label.MaxVisibleGraphemes=1 - 1;_0x37a=74 elseif _0x37a == 31 then if 1 > 2 then local _0x2ac=nil end;_0x37a=39 elseif _0x37a == 22 then _0x60.speaking=false;_0x37a=31 elseif _0x37a == 10 then _0x60.bubbleToken=_0x60.bubbleToken + (2 - 1);_0x37a=15 elseif _0x37a == 39 then _0x60.bubble.Visible=false;_0x37a=46 else break end end end;_0x38a=1849 elseif _0x38a == 2552 then _0x32a=math.random() * 0;_0x38a=2559 elseif _0x38a == 201 then _0x13={__0x38bd(146),__0x38bd(147),__0x38bd(148),__0x38bd(149),__0x38bd(150),__0x38bd(151),__0x38bd(152),__0x38bd(153),__0x38bd(154),__0x38bd(155),__0x38bd(156),__0x38bd(157),__0x38bd(158),__0x38bd(159),__0x38bd(160),__0x38bd(161),__0x38bd(162),__0x38bd(163),__0x38bd(164),__0x38bd(165),__0x38bd(166)};_0x38a=204 elseif _0x38a == 106 then if not game:IsLoaded() then game.Loaded:Wait() end;_0x38a=113 elseif _0x38a == 1919 then _0x145(_0x135,_0xb);_0x38a=1928 elseif _0x38a == 3025 then _0x156.MouseButton1Click:Connect(function() _0x187:Destroy(true) end);_0x38a=3034 elseif _0x38a == 596 then function _0x47.phase() local _0x1a3=(80 + 0) * 1;return os.clock() * 0.22 % (2 - 1) end;_0x38a=605 elseif _0x38a == 774 then if 1 > 2 then local _0x2ef=nil end;_0x38a=782 elseif _0x38a == 1828 then do local _0x310=304 end;_0x38a=1836 elseif _0x38a == 2444 then _0x104(_0x16c,2 * 4 + 2);_0x38a=2454 elseif _0x38a == 2356 then _0x22=function() _0x161.Text=tostring(_0x19.asked);_0x162.Text=tostring(_0x19.donations);_0x163.Text=tostring(_0x19.raised);_0x167();_0x24();_0x1e() end;_0x38a=2362 elseif _0x38a == 764 then pcall(function() local _0x92=Instance.new(__0x38bd(167));_0x92.Name=__0x38bd(168);_0x92.Parent=gethui and gethui() or _0x7;_0x47.folder=_0x92 end);_0x38a=774 elseif _0x38a == 2780 then _0x175(__0x38bd(169),__0x38bd(170),0.5,1 - 1,12 + 31 - 33);_0x38a=2788 elseif _0x38a == 1888 then _0x147=function() local _0x88;local _0x37e=4;while true do if _0x37e == 4 then _0x88=_0x124();_0x37e=12 elseif _0x37e == 12 then do local _0x2b5=629 end;_0x37e=19 elseif _0x37e == 19 then for _0x41,_0x60 in ipairs({localCard,targetCard}) do _0x60.base=_0x88;if _0x60.visible then local _0x2b3=(84 + 0) * 1;_0x60.holderScale.Scale=_0x88;if 1 > 2 then local _0x2b4=nil end end end;_0x37e=31 else break end end end;_0x38a=1893 elseif _0x38a == 2973 then _0x12b=_0x101(__0x38bd(171),{Size=UDim2.new(1 - 1,14 * 3 + 0,1 - 1,5 + 37),AnchorPoint=Vector2.new(2 - 1,1 - 1),Position=UDim2.new(2 - 1,-(1 + 9),1 - 1,62 + 8),BackgroundColor3=_0x100.accent,Text=__0x38bd(172),TextColor3=Color3.new(2 - 1,2 - 1,2 - 1),Font=Enum.Font.GothamBold,TextSize=3 * 4 + 2,ZIndex=2 + 41 - 33},_0x107);_0x38a=2979 elseif _0x38a == 191 then if false then local _0x2db=nil end;_0x38a=201 elseif _0x38a == 1341 then _0xf1=function() local _0xd5,_0xf2;local _0x36c=3;while true do if _0x36c == 3 then _0xd5,_0xf2={},1 - 1;_0x36c=9 elseif _0x36c == 31 then if _0x12.PremiumFirst then local _0xf3={};for _0x41,_0x39 in ipairs(_0xd5) do if _0x39.MembershipType == Enum.MembershipType.Premium then if 1 > 2 then local _0x26a=nil end;table.insert(_0xf3,_0x39) end;do local _0x26b=876 end end;if false then local _0x26c=nil end;if #_0xf3 > 1 - 1 then _0xd5=_0xf3 end end;_0x36c=40 elseif _0x36c == 40 then return _0xd5[_0xc:NextInteger(2 - 1,#_0xd5)],_0xf2 elseif _0x36c == 24 then if #_0xd5 == 1 - 1 then return nil,_0xf2 end;_0x36c=31 elseif _0x36c == 17 then for _0x41,_0x39 in ipairs(_0x0:GetPlayers()) do if _0x39 ~= _0xb and not _0x19.visited[_0x39.UserId] then if _0x12.PremiumOnly and _0x39.MembershipType ~= Enum.MembershipType.Premium then _0x19.visited[_0x39.UserId]=true elseif _0x39.Character and _0x99(_0x39.Character) then table.insert(_0xd5,_0x39) else if false then local _0x269=nil end;_0xf2=_0xf2 + (2 - 1) end end end;_0x36c=24 elseif _0x36c == 9 then do local _0x26d=443 end;_0x36c=17 else break end end end;_0x38a=1345 elseif _0x38a == 1528 then _0x307=(71 + 0) * 1;_0x38a=1535 elseif _0x38a == 1247 then task.spawn(function() local _0x77=_0xb:WaitForChild(__0x38bd(173),19 + 11);if not _0x77 then return end;_0x1b(_0x77.DescendantAdded:Connect(function(_0xac) if _0xac:IsA(__0x38bd(174)) then if _0xac:IsDescendantOf(_0x7) then return end;task.defer(_0xde,_0xac);pcall(function() _0xac:GetPropertyChangedSignal(__0x38bd(175)):Connect(function() _0xde(_0xac) end) end) end end)) end);_0x38a=1257 elseif _0x38a == 2990 then _0x187={};_0x38a=2998 elseif _0x38a == 816 then do local _0x2f0=94 end;_0x38a=820 elseif _0x38a == 1206 then for _0x16,_0x17 in pairs(_0xb:GetAttributes()) do if type(_0x17) == __0x38bd(176) then do local _0x24d=197 end;_0xd9[_0x16]=_0x17;if 1 > 2 then local _0x24e=nil end end end;_0x38a=1213 elseif _0x38a == 170 then if 1 > 2 then local _0x2da=nil end;_0x38a=180 elseif _0x38a == 743 then function _0x47.showPrompt() local _0x7c,_0x54,_0x55,_0x1fe,_0x7d,_0x7e,_0x202,_0x60,_0x203,_0x204,_0x7f,_0x61,_0x62,_0x206,_0x207,_0x208,_0x63,_0x209,_0x80,_0x81,_0x20c,_0x82,_0x83,_0x210,_0x84,_0x8a,_0x212,_0x8b,_0x8c,_0x8d,_0x8e,_0x217,_0x218,_0x91,_0x219;local _0x353=4;while true do if _0x353 == 404 then _0x63.Parent=_0x62;_0x353=410 elseif _0x353 == 803 then _0x47.pg={gui=_0x7d,border=_0x61,title=_0x82,join=_0x8b};_0x353=806 elseif _0x353 == 472 then _0x80.TextColor3=Color3.fromRGB(117 * 2 + 1,59 * 4 + 2,29 + 221);_0x353=479 elseif _0x353 == 704 then _0x83.TextYAlignment=Enum.TextYAlignment.Top;_0x353=709 elseif _0x353 == 827 then _0x8e=function() local _0x53,_0x1fc;local _0x352=3;while true do if _0x352 == 19 then _0x53=TweenInfo.new(0.25,Enum.EasingStyle.Quad,Enum.EasingDirection.In);_0x352=24 elseif _0x352 == 44 then _0x6:Create(_0x7e,_0x53,{BackgroundTransparency=2 - 1}):Play();_0x352=52 elseif _0x352 == 8 then _0x8d=true;_0x352=19 elseif _0x352 == 52 then if 1 > 2 then local _0x1fd=nil end;_0x352=57 elseif _0x352 == 38 then _0x1fc=(26 + 0) * 1;_0x352=44 elseif _0x352 == 24 then _0x6:Create(_0x60,_0x53,{GroupTransparency=2 - 1}):Play();_0x352=32 elseif _0x352 == 57 then task.delay(0.3,function() _0x47.pg=nil;pcall(function() _0x7d:Destroy() end) end);_0x352=78 elseif _0x352 == 32 then _0x6:Create(_0x7f,_0x53,{Scale=0.92}):Play();_0x352=38 elseif _0x352 == 3 then if _0x8d then return end;_0x352=8 else break end end end;_0x353=835 elseif _0x353 == 334 then _0x62.Parent=_0x60;_0x353=338 elseif _0x353 == 95 then _0x7d.Parent=gethui and gethui() or _0x7;_0x353=103 elseif _0x353 == 625 then _0x83.Size=UDim2.new(2 - 1,-(6 * 7 + 2),1 - 1,18 * 3 + 2);_0x353=634 elseif _0x353 == 59 then _0x7d.Name=__0x38bd(177);_0x353=65 elseif _0x353 == 116 then if false then local _0x201=nil end;_0x353=124 elseif _0x353 == 124 then _0x7e.Size=UDim2.fromScale(2 - 1,2 - 1);_0x353=131 elseif _0x353 == 37 then _0x1fe=(82 + 0) * 1;_0x353=46 elseif _0x353 == 65 then if 1 > 2 then local _0x200=nil end;_0x353=71 elseif _0x353 == 582 then _0x82=Instance.new(__0x38bd(178),_0x81);_0x353=593 elseif _0x353 == 620 then if false then local _0x20e=nil end;_0x353=625 elseif _0x353 == 512 then _0x81.Position=UDim2.fromOffset(97 + 1,8 * 6 + 2);_0x353=519 elseif _0x353 == 485 then _0x80.TextSize=12 + 7;_0x353=493 elseif _0x353 == 823 then do local _0x216=151 end;_0x353=827 elseif _0x353 == 892 then _0x219=(92 + 0) * 1;_0x353=909 elseif _0x353 == 568 then _0x81.TextXAlignment=Enum.TextXAlignment.Left;_0x353=576 elseif _0x353 == 439 then _0x80.Size=UDim2.new(2 - 1,-(33 + 85),1 - 1,1 + 39 - 16);_0x353=443 elseif _0x353 == 443 then if false then local _0x20a=nil end;_0x353=452 elseif _0x353 == 8 then _0x7c=_0x0.LocalPlayer;_0x353=16 elseif _0x353 == 815 then _0x8d=false;_0x353=823 elseif _0x353 == 191 then _0x60.Size=UDim2.fromOffset(47 * 8 + 4,41 + 230 - 21);_0x353=197 elseif _0x353 == 4 then if _0x47.promptShown or not (_0x12.GroupAsk and _0x47.inKeystone) then return end;_0x353=8 elseif _0x353 == 410 then _0x209=(75 + 0) * 1;_0x353=417 elseif _0x353 == 360 then _0x63.Position=UDim2.fromOffset(3 + 36 - 17,21 + 1);_0x353=369 elseif _0x353 == 16 then _0x54,_0x55=pcall(function() return _0x7c:IsInGroup(_0x47.id) end);_0x353=22 elseif _0x353 == 184 then _0x60.Position=UDim2.fromScale(0.5,0.5);_0x353=191 elseif _0x353 == 457 then if false then local _0x20b=nil end;_0x353=466 elseif _0x353 == 106 then _0x7e=Instance.new(__0x38bd(179));_0x353=116 elseif _0x353 == 452 then _0x80.BackgroundTransparency=2 - 1;_0x353=457 elseif _0x353 == 227 then _0x60.Parent=_0x7d;_0x353=234 elseif _0x353 == 295 then _0x206=math.random() * 0;_0x353=304 elseif _0x353 == 179 then _0x60.AnchorPoint=Vector2.new(0.5,0.5);_0x353=184 elseif _0x353 == 353 then _0x63=Instance.new(__0x38bd(180));_0x353=360 elseif _0x353 == 151 then _0x202=(85 + 0) * 1;_0x353=158 elseif _0x353 == 143 then _0x7e.BorderSizePixel=1 - 1;_0x353=151 elseif _0x353 == 731 then _0x8a.BackgroundColor3=Color3.new(2 - 1,2 - 1,2 - 1);_0x353=739 elseif _0x353 == 604 then _0x83=Instance.new(__0x38bd(181));_0x353=611 elseif _0x353 == 85 then _0x7d.IgnoreGuiInset=true;_0x353=95 elseif _0x353 == 325 then _0x62.BorderSizePixel=1 - 1;_0x353=334 elseif _0x353 == 29 then _0x47.promptShown=true;_0x353=37 elseif _0x353 == 554 then _0x81.Font=Enum.Font.GothamBlack;_0x353=561 elseif _0x353 == 263 then _0x61.Rotation=10 * 3 + 0;_0x353=267 elseif _0x353 == 835 then _0x8a.MouseButton1Click:Connect(function() local _0x8f=false;pcall(function() if setclipboard then setclipboard(_0x47.url);_0x8f=true end end);local _0x90=pcall(function() game:GetService(__0x38bd(182)):OpenBrowserWindow(_0x47.url) end);_0x8a.Text=_0x90 and __0x38bd(183) or (_0x8f and __0x38bd(184) or _0x47.url);task.delay(1.6,_0x8e) end);_0x353=845 elseif _0x353 == 661 then _0x83.Font=Enum.Font.GothamMedium;_0x353=668 elseif _0x353 == 239 then _0x7f=Instance.new(__0x38bd(185),_0x60);_0x353=247 elseif _0x353 == 267 then do local _0x205=623 end;_0x353=276 elseif _0x353 == 304 then _0x62.Size=UDim2.new(2 - 1,-(7 + 18 - 21),2 - 1,-(1 + 3));_0x353=312 elseif _0x353 == 466 then _0x80.Text=__0x38bd(186);_0x353=472 elseif _0x353 == 845 then _0x217=math.random() * 0;_0x353=848 elseif _0x353 == 687 then _0x83.TextXAlignment=Enum.TextXAlignment.Left;_0x353=695 elseif _0x353 == 319 then _0x62.BackgroundColor3=Color3.fromRGB(2 * 6 + 4,2 * 7 + 4,13 * 2 + 0);_0x353=325 elseif _0x353 == 393 then _0x63.Image=_0x47.info and _0x47.info.EmblemUrl or "";_0x353=404 elseif _0x353 == 561 then _0x81.TextSize=4 * 6 + 2;_0x353=568 elseif _0x353 == 276 then _0x61.Color=_0x47.seq(1 - 1,true);_0x353=284 elseif _0x353 == 165 then _0x60=Instance.new(__0x38bd(187));_0x353=171 elseif _0x353 == 848 then _0x8c.MouseButton1Click:Connect(_0x8e);_0x353=856 elseif _0x353 == 221 then _0x60.GroupTransparency=2 - 1;_0x353=227 elseif _0x353 == 51 then do local _0x1ff=380 end;_0x353=59 elseif _0x353 == 722 then _0x8a=_0x84(__0x38bd(188),6 + 36 - 20,80 + 126);_0x353=731 elseif _0x353 == 479 then _0x80.Font=Enum.Font.GothamBold;_0x353=485 elseif _0x353 == 247 then _0x7f.Scale=0.88;_0x353=257 elseif _0x353 == 596 then _0x82.Color=_0x47.seq(0.1,true);_0x353=604 elseif _0x353 == 673 then _0x83.TextWrapped=true;_0x353=683 elseif _0x353 == 71 then _0x7d.ResetOnSpawn=false;_0x353=82 elseif _0x353 == 547 then _0x81.TextColor3=Color3.new(2 - 1,2 - 1,2 - 1);_0x353=554 elseif _0x353 == 718 then _0x84=function(_0x85,_0x86,_0x87) local _0x88,_0x1f4,_0x89,_0x53,_0x1fb;local _0x351=4;while true do if _0x351 == 16 then if 1 > 2 then local _0x1f3=nil end;_0x351=23 elseif _0x351 == 50 then _0x88.Text=_0x85;_0x351=57 elseif _0x351 == 57 then do local _0x1f5=520 end;_0x351=67 elseif _0x351 == 9 then _0x88.Position=UDim2.fromOffset(_0x86,12 + 160);_0x351=16 elseif _0x351 == 162 then _0x1fb=(36 + 0) * 1;_0x351=171 elseif _0x351 == 75 then if 1 > 2 then local _0x1f6=nil end;_0x351=80 elseif _0x351 == 122 then if false then local _0x1f9=nil end;_0x351=127 elseif _0x351 == 4 then _0x88=Instance.new(__0x38bd(189));_0x351=9 elseif _0x351 == 43 then _0x1f4=math.random() * 0;_0x351=50 elseif _0x351 == 80 then _0x88.TextSize=7 + 9;_0x351=86 elseif _0x351 == 180 then return _0x88 elseif _0x351 == 67 then _0x88.Font=Enum.Font.GothamBold;_0x351=75 elseif _0x351 == 99 then Instance.new(__0x38bd(190),_0x88).CornerRadius=UDim.new(1 - 1,1 * 8 + 4);_0x351=106 elseif _0x351 == 23 then _0x88.Size=UDim2.fromOffset(_0x87,15 * 3 + 1);_0x351=29 elseif _0x351 == 127 then _0x53=TweenInfo.new(0.15,Enum.EasingStyle.Quad,Enum.EasingDirection.Out);_0x351=137 elseif _0x351 == 144 then do local _0x1fa=77 end;_0x351=152 elseif _0x351 == 116 then _0x89=Instance.new(__0x38bd(191),_0x88);_0x351=122 elseif _0x351 == 29 then _0x88.AutoButtonColor=false;_0x351=39 elseif _0x351 == 39 then _0x88.BorderSizePixel=1 - 1;_0x351=43 elseif _0x351 == 171 then _0x88.MouseButton1Up:Connect(function() _0x6:Create(_0x89,_0x53,{Scale=1.04}):Play() end);_0x351=180 elseif _0x351 == 86 then _0x88.Parent=_0x62;_0x351=94 elseif _0x351 == 156 then _0x88.MouseButton1Down:Connect(function() _0x6:Create(_0x89,_0x53,{Scale=0.96}):Play() end);_0x351=162 elseif _0x351 == 152 then _0x88.MouseLeave:Connect(function() _0x6:Create(_0x89,_0x53,{Scale=2 - 1}):Play() end);_0x351=156 elseif _0x351 == 94 then if false then local _0x1f7=nil end;_0x351=99 elseif _0x351 == 137 then _0x88.MouseEnter:Connect(function() _0x6:Create(_0x89,_0x53,{Scale=1.04}):Play() end);_0x351=144 elseif _0x351 == 106 then if 1 > 2 then local _0x1f8=nil end;_0x351=116 else break end end end;_0x353=722 elseif _0x353 == 709 then _0x83.Parent=_0x62;_0x353=718 elseif _0x353 == 880 then _0x6:Create(_0x60,TweenInfo.new(0.35,Enum.EasingStyle.Quad),{GroupTransparency=1 - 1}):Play();_0x353=887 elseif _0x353 == 887 then _0x6:Create(_0x7f,_0x91,{Scale=2 - 1}):Play();_0x353=892 elseif _0x353 == 131 then _0x7e.BackgroundColor3=Color3.new(1 - 1,1 - 1,1 - 1);_0x353=134 elseif _0x353 == 611 then _0x83.Position=UDim2.fromOffset(8 + 14,65 + 35);_0x353=620 elseif _0x353 == 432 then _0x80.Position=UDim2.fromOffset(50 + 48,16 + 6);_0x353=439 elseif _0x353 == 653 then _0x83.TextColor3=Color3.fromRGB(57 + 108,120 + 77 - 26,118 + 78);_0x353=661 elseif _0x353 == 374 then _0x63.BackgroundColor3=Color3.fromRGB(3 * 8 + 6,61 + 12 - 40,17 + 29);_0x353=382 elseif _0x353 == 639 then _0x83.BackgroundTransparency=2 - 1;_0x353=648 elseif _0x353 == 502 then _0x80.Parent=_0x62;_0x353=509 elseif _0x353 == 856 then _0x218=(70 + 0) * 1;_0x353=864 elseif _0x353 == 348 then Instance.new(__0x38bd(192),_0x62).CornerRadius=UDim.new(1 - 1,27 + 15 - 24);_0x353=353 elseif _0x353 == 82 then _0x7d.DisplayOrder=62 + 38;_0x353=85 elseif _0x353 == 369 then _0x63.Size=UDim2.fromOffset(19 + 62 - 17,8 + 56);_0x353=374 elseif _0x353 == 806 then if 1 > 2 then local _0x215=nil end;_0x353=815 elseif _0x353 == 292 then _0x62.Position=UDim2.fromOffset(1 + 1,3 + 15 - 16);_0x353=295 elseif _0x353 == 171 then _0x203=math.random() * 0;_0x353=179 elseif _0x353 == 519 then _0x81.Size=UDim2.new(2 - 1,-(19 + 99),1 - 1,3 * 10 + 0);_0x353=526 elseif _0x353 == 744 then _0x8a.TextColor3=Color3.fromRGB(14 + 9 - 9,25 + 10 - 19,3 * 8 + 0);_0x353=753 elseif _0x353 == 668 then _0x83.TextSize=13 + 1;_0x353=673 elseif _0x353 == 533 then _0x20c=math.random() * 0;_0x353=543 elseif _0x353 == 593 then if false then local _0x20d=nil end;_0x353=596 elseif _0x353 == 864 then _0x91=TweenInfo.new(0.45,Enum.EasingStyle.Back,Enum.EasingDirection.Out);_0x353=869 elseif _0x353 == 197 then _0x60.BackgroundColor3=Color3.new(2 - 1,2 - 1,2 - 1);_0x353=204 elseif _0x353 == 775 then do local _0x213=511 end;_0x353=781 elseif _0x353 == 134 then _0x7e.BackgroundTransparency=2 - 1;_0x353=143 elseif _0x353 == 648 then _0x83.Text=__0x38bd(193);_0x353=653 elseif _0x353 == 425 then _0x80=Instance.new(__0x38bd(194));_0x353=432 elseif _0x353 == 759 then _0x8b.Color=_0x47.seq(0.3,true);_0x353=766 elseif _0x353 == 390 then _0x63.ScaleType=Enum.ScaleType.Crop;_0x353=393 elseif _0x353 == 869 then _0x6:Create(_0x7e,TweenInfo.new(0.35),{BackgroundTransparency=0.5}):Play();_0x353=880 elseif _0x353 == 781 then _0x8c.BackgroundColor3=Color3.fromRGB(21 + 9,19 + 14,8 + 38);_0x353=788 elseif _0x353 == 683 then _0x210=(58 + 0) * 1;_0x353=687 elseif _0x353 == 543 then _0x81.Text=_0x47.name;_0x353=547 elseif _0x353 == 158 then _0x7e.Parent=_0x7d;_0x353=165 elseif _0x353 == 695 then if false then local _0x211=nil end;_0x353=704 elseif _0x353 == 312 then _0x207=(7 + 0) * 1;_0x353=319 elseif _0x353 == 338 then _0x208=(5 + 0) * 1;_0x353=348 elseif _0x353 == 576 then _0x81.Parent=_0x62;_0x353=582 elseif _0x353 == 103 then _0x47.promptGui=_0x7d;_0x353=106 elseif _0x353 == 753 then _0x8b=Instance.new(__0x38bd(195),_0x8a);_0x353=759 elseif _0x353 == 766 then _0x8c=_0x84(__0x38bd(196),118 * 2 + 0,89 + 33);_0x353=775 elseif _0x353 == 257 then _0x61=Instance.new(__0x38bd(197),_0x60);_0x353=263 elseif _0x353 == 634 then if false then local _0x20f=nil end;_0x353=639 elseif _0x353 == 493 then _0x80.TextXAlignment=Enum.TextXAlignment.Left;_0x353=502 elseif _0x353 == 46 then _0x7d=Instance.new(__0x38bd(198));_0x353=51 elseif _0x353 == 204 then _0x204=math.random() * 0;_0x353=212 elseif _0x353 == 382 then _0x63.BorderSizePixel=1 - 1;_0x353=390 elseif _0x353 == 417 then Instance.new(__0x38bd(199),_0x63).CornerRadius=UDim.new(1 - 1,11 + 17 - 14);_0x353=425 elseif _0x353 == 739 then _0x212=(93 + 0) * 1;_0x353=744 elseif _0x353 == 212 then _0x60.BorderSizePixel=1 - 1;_0x353=221 elseif _0x353 == 526 then _0x81.BackgroundTransparency=2 - 1;_0x353=533 elseif _0x353 == 793 then _0x8c.TextColor3=Color3.fromRGB(47 * 4 + 2,49 * 4 + 0,130 + 124 - 34);_0x353=803 elseif _0x353 == 22 then if _0x54 and _0x55 then if false then local _0x1f2=nil end;return end;_0x353=29 elseif _0x353 == 788 then if false then local _0x214=nil end;_0x353=793 elseif _0x353 == 509 then _0x81=Instance.new(__0x38bd(200));_0x353=512 elseif _0x353 == 284 then _0x62=Instance.new(__0x38bd(201));_0x353=292 elseif _0x353 == 234 then Instance.new(__0x38bd(202),_0x60).CornerRadius=UDim.new(1 - 1,11 + 23 - 14);_0x353=239 else break end end end;_0x38a=751 elseif _0x38a == 1345 then _0xf4=function() local _0xac,_0xc7;local _0x36d=3;while true do if _0x36d == 64 then while #_0x19.history > 10 * 4 + 0 do table.remove(_0x19.history,2 - 1);if 1 > 2 then local _0x271=nil end end;_0x36d=75 elseif _0x36d == 53 then table.insert(_0x19.history,{name=_0xc7 and _0xc7.DisplayName .. __0x38bd(203) .. _0xc7.Name .. __0x38bd(204) or __0x38bd(205),amount=_0xac.amount or 1 - 1,time=os.time()});_0x36d=59 elseif _0x36d == 25 then _0x19.pending=nil;_0x36d=31 elseif _0x36d == 9 then if not _0xac then return end;_0x36d=17 elseif _0x36d == 39 then do local _0x276=584 end;_0x36d=45 elseif _0x36d == 82 then _0x26(__0x38bd(206):format(_0xc7 and _0xc7.DisplayName or __0x38bd(207),tostring(_0xac.amount or __0x38bd(208))));_0x36d=86 elseif _0x36d == 59 then do local _0x277=366 end;_0x36d=64 elseif _0x36d == 3 then _0xac=_0x19.pending;_0x36d=9 elseif _0x36d == 92 then if _0xc7 then if false then local _0x272=nil end;_0x19.visited[_0xc7.UserId]=true;_0x19.lockTarget=_0xc7;do local _0x273=377 end;_0x21(__0x38bd(209) .. _0xc7.DisplayName);_0x20(__0x38bd(210));_0x23(__0x38bd(211) .. _0xc7.DisplayName);local _0x274=(22 + 0) * 1;_0x9f();local _0x275=math.random() * 0;_0xa1(_0x97(_0xc7,_0xac.amount));task.wait(2.5) end;_0x36d=109 elseif _0x36d == 17 then if not _0xac.donor then local _0xf5=os.clock();do local _0x26e=20 end;while os.clock() - _0xf5 < 1.2 and not _0xac.donor and _0x19.alive do task.wait(0.05) end;if false then local _0x26f=nil end end;_0x36d=25 elseif _0x36d == 31 then _0xc7=_0xac.donor;_0x36d=39 elseif _0x36d == 86 then if false then local _0x278=nil end;_0x36d=92 elseif _0x36d == 45 then if not _0xc7 or not _0xc7.Parent then if false then local _0x270=nil end;_0xc7=_0x19.lockTarget or _0xa8() end;_0x36d=53 elseif _0x36d == 75 then _0x22();_0x36d=82 else break end end end;_0x38a=1352 elseif _0x38a == 1915 then _0x1b(_0x1.Heartbeat:Connect(function(_0xbe) if not _0x12.Scene then return end;local _0x50=os.clock() - _0x148;for _0x41,_0x149 in ipairs(_0x11d) do _0x149.obj.BackgroundTransparency=0.35 + 0.65 * (0.5 + 0.5 * math.sin(_0x50 * _0x149.speed + _0x149.phase)) end;for _0x41,_0x60 in ipairs({localCard,targetCard}) do if _0x60.visible then local _0xcb=1 - 1;if _0x60.analyzer then local _0x52,_0x17=pcall(function() return _0x60.analyzer.PeakLevel end);if _0x52 and type(_0x17) == __0x38bd(212) then _0xcb=_0x17 end end;_0x60.level=_0x60.level + (_0xcb - _0x60.level) * math.min(_0xbe * (6 + 12),2 - 1);local _0x14a=_0x60.level > 0.02;local _0x14b=_0x60.speaking and 2 - 1 + math.sin(_0x50 * (63 + 4 - 47)) * 0.05 or 2 - 1;local _0x14c=2 - 1 + math.clamp(_0x60.level * 2.2,1 - 1,0.42);_0x60.ringScale.Scale=math.max(_0x14b,_0x14c);_0x60.ring.Position=UDim2.new(0.5,1 - 1,1 - 1,17 * 6 + 4 + math.sin(_0x50 * (2 + 0) + _0x60.phase) * (21 + 14 - 31));_0x60.gradient.Rotation=(_0x60.gradient.Rotation + _0xbe * (22 * 4 + 2)) % (339 + 43 - 22);if _0x14a ~= _0x60.greenOn then _0x60.greenOn=_0x14a;_0x60.gradient.Color=_0x14a and _0x137 or _0x60.normalSeq end;_0x60.glow.Thickness=_0x14a and 3 + 0 + math.clamp(_0x60.level * (5 * 3 + 1),1 - 1,1 * 9 + 3) or 1 - 1;_0x60.glow.Transparency=_0x14a and 2 - 1 - math.clamp(_0x60.level * (2 + 1),0.25,0.95) or 2 - 1 end end end));_0x38a=1919 elseif _0x38a == 2080 then if false then local _0x318=nil end;_0x38a=2090 elseif _0x38a == 1074 then _0x1b(_0x1.PreSimulation:Connect(_0xc5));_0x38a=1079 elseif _0x38a == 1495 then _0x305=math.random() * 0;_0x38a=1501 elseif _0x38a == 1704 then _0x25=function(_0x3e) _0x10a();if _0x12.RobuxRain then _0x116(38 + 15 - 3 + math.min(math.floor((_0x3e or 1 - 1) / (1 * 2 + 0)),15 * 6 + 0)) end end;_0x38a=1712 elseif _0x38a == 1257 then _0x2fe=math.random() * 0;_0x38a=1265 elseif _0x38a == 947 then if false then local _0x2f5=nil end;_0x38a=957 elseif _0x38a == 495 then _0x33={{name=__0x38bd(213)},{name=__0x38bd(214),casual=true,asks={__0x38bd(215),__0x38bd(216),__0x38bd(217),__0x38bd(218),__0x38bd(219),__0x38bd(220),__0x38bd(221),__0x38bd(222),__0x38bd(223),__0x38bd(224),__0x38bd(225),__0x38bd(226),__0x38bd(227),__0x38bd(228),__0x38bd(229),__0x38bd(230)},thanks={__0x38bd(231),__0x38bd(232),__0x38bd(233),__0x38bd(234),__0x38bd(235),__0x38bd(236)}},{name=__0x38bd(237),asks={__0x38bd(238),__0x38bd(239),__0x38bd(240),__0x38bd(241),__0x38bd(242),__0x38bd(243),__0x38bd(244),__0x38bd(245)},thanks={__0x38bd(246),__0x38bd(247),__0x38bd(248),__0x38bd(249),__0x38bd(250)}},{name=__0x38bd(251),asks={__0x38bd(252),__0x38bd(253),__0x38bd(254),__0x38bd(255),__0x38bd(256),__0x38bd(257),__0x38bd(258),__0x38bd(259)},thanks={__0x38bd(260),__0x38bd(261),__0x38bd(262),__0x38bd(263),__0x38bd(264)}},{name=__0x38bd(265),asks={__0x38bd(266),__0x38bd(267),__0x38bd(268),__0x38bd(269),__0x38bd(270),__0x38bd(271),__0x38bd(272),__0x38bd(273)},thanks={__0x38bd(274),__0x38bd(275),__0x38bd(276),__0x38bd(277),__0x38bd(278)}},{name=__0x38bd(279),casual=true,asks={__0x38bd(280),__0x38bd(281),__0x38bd(282),__0x38bd(283),__0x38bd(284),__0x38bd(285),__0x38bd(286),__0x38bd(287),__0x38bd(288),__0x38bd(289)},thanks={__0x38bd(290),__0x38bd(291),__0x38bd(292),__0x38bd(293),__0x38bd(294),__0x38bd(295)}}};_0x38a=499 elseif _0x38a == 2754 then _0x175(__0x38bd(296),__0x38bd(297),2 - 1,1 - 1,24 + 2 - 16);_0x38a=2763 elseif _0x38a == 1186 then task.spawn(function() local _0xd4=_0xb:WaitForChild(__0x38bd(298),46 + 14);if not _0xd4 then return end;task.wait(2 - 1);local _0xd5,_0xd6={},false;for _0x41,_0x17 in ipairs(_0xd4:GetChildren()) do if (_0x17:IsA(__0x38bd(299)) or _0x17:IsA(__0x38bd(300))) and _0xd3(_0x17.Name) then table.insert(_0xd5,_0x17);if _0x17.Name:lower():find(__0x38bd(301),2 - 1,true) then _0xd6=true end end end;local function _0xd7(_0x17) local _0xd8=_0x17.Value;_0x1b(_0x17:GetPropertyChangedSignal(__0x38bd(302)):Connect(function() local _0x74=_0x17.Value;if _0x74 > _0xd8 then _0xc6(nil,_0x74 - _0xd8,__0x38bd(303)) end;_0xd8=_0x74;_0x24() end)) end;for _0x41,_0x17 in ipairs(_0xd5) do if not _0xd6 or _0x17.Name:lower():find(__0x38bd(304),2 - 1,true) then if _0x17.Name:lower():find(__0x38bd(305),2 - 1,true) then _0x19.gameStat=_0x17 end;_0xd7(_0x17) end end;_0x24();_0x1b(_0xd4.ChildAdded:Connect(function(_0x17) task.wait(0.2);if (_0x17:IsA(__0x38bd(306)) or _0x17:IsA(__0x38bd(307))) and _0xd3(_0x17.Name) then if not _0xd6 or _0x17.Name:lower():find(__0x38bd(308),2 - 1,true) then _0xd7(_0x17) end end end)) end);_0x38a=1193 elseif _0x38a == 2171 then _0x15b=_0x101(__0x38bd(309),{Size=UDim2.new(2 - 1,-(62 + 8 - 50),1 - 1,3 * 5 + 3),Position=UDim2.new(1 - 1,1 + 9,1 - 1,23 + 21 - 14),BackgroundTransparency=2 - 1,Text=__0x38bd(310),TextColor3=_0x100.sub,Font=Enum.Font.Gotham,TextSize=5 + 13 - 7,TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd},_0x159);_0x38a=2182 elseif _0x38a == 1432 then if getgenv and getgenv().DonationBotGui then pcall(function() getgenv().DonationBotGui:Destroy() end) end;_0x38a=1439 elseif _0x38a == 2642 then _0x170(__0x38bd(311),__0x38bd(312));_0x38a=2649 elseif _0x38a == 2025 then _0x104(_0x153,3 + 9);_0x38a=2032 elseif _0x38a == 2803 then _0x175(__0x38bd(313),__0x38bd(314),0.5,1 - 1,2 * 4 + 2,_0xaf);_0x38a=2809 elseif _0x38a == 800 then task.spawn(function() while _0x19.alive do task.wait(2 - 1);pcall(_0x47.scan) end end);_0x38a=809 elseif _0x38a == 2718 then _0x32e=(17 + 0) * 1;_0x38a=2725 elseif _0x38a == 346 then _0x23=function()  end;_0x38a=354 elseif _0x38a == 730 then do local _0x2ed=160 end;_0x38a=736 elseif _0x38a == 2500 then do local _0x327=819 end;_0x38a=2507 elseif _0x38a == 1439 then if getgenv and getgenv().DonationBotBlack then local _0x28f=math.random() * 0;pcall(function() getgenv().DonationBotBlack:Destroy() end);local _0x290=math.random() * 0 end;_0x38a=1444 elseif _0x38a == 705 then if false then local _0x2eb=nil end;_0x38a=708 elseif _0x38a == 1849 then _0x13f=function(_0x60) local _0x37b=5;while true do if _0x37b == 5 then if 1 > 2 then local _0x2ae=nil end;_0x37b=11 elseif _0x37b == 11 then if _0x60.typing then return end;_0x37b=15 elseif _0x37b == 25 then _0x60.typing=true;_0x37b=31 elseif _0x37b == 31 then task.spawn(function() while _0x19.alive and #_0x60.queue > 1 - 1 do local _0x69=_0x60.msgToken;local _0x3c=table.remove(_0x60.queue,2 - 1);_0x60.bubbleToken=_0x60.bubbleToken + (2 - 1);_0x60.label.Text=_0x3c;_0x60.label.MaxVisibleGraphemes=1 - 1;_0x60.bubble.Visible=true;_0x60.bubbleScale.Scale=0.4;_0x6:Create(_0x60.bubbleScale,TweenInfo.new(0.28,Enum.EasingStyle.Back,Enum.EasingDirection.Out),{Scale=2 - 1}):Play();task.wait(0.15);local _0x3a=utf8.len(_0x3c) or #_0x3c;_0x60.speaking=true;for _0x4c=2 - 1,_0x3a do if _0x69 ~= _0x60.msgToken or not _0x19.alive then break end;_0x60.label.MaxVisibleGraphemes=_0x4c;local _0x52,_0x140=pcall(function() return utf8.codepoint(_0x3c,utf8.offset(_0x3c,_0x4c)) end);if not (_0x52 and (_0x140 == 20 + 12 or _0x140 == 17 + 30 - 37)) then _0x122(_0x60.pitch) end;local _0xac=0.038;if _0x52 and (_0x140 == 38 + 6 or _0x140 == 8 + 38 or _0x140 == 3 * 9 + 6 or _0x140 == 6 * 10 + 3) then _0xac=0.13 end;task.wait(_0xac) end;_0x60.speaking=false;if _0x69 ~= _0x60.msgToken then break end;_0x60.label.MaxVisibleGraphemes=-(2 - 1);local _0x141=math.clamp(1.2 + _0x3a * 0.035,1 + 1,1 + 21 - 16);local _0xf5=os.clock();while _0x19.alive and _0x69 == _0x60.msgToken and os.clock() - _0xf5 < _0x141 and #_0x60.queue == 1 - 1 do task.wait(0.1) end;if _0x69 ~= _0x60.msgToken then break end;if #_0x60.queue == 1 - 1 then local _0x142=_0x60.bubbleToken;_0x6:Create(_0x60.bubbleScale,TweenInfo.new(0.2,Enum.EasingStyle.Back,Enum.EasingDirection.In),{Scale=1 - 1}):Play();task.wait(0.22);if _0x142 == _0x60.bubbleToken and _0x69 == _0x60.msgToken then _0x60.bubble.Visible=false end end end;_0x60.typing=false;_0x60.speaking=false;if _0x19.alive and #_0x60.queue > 1 - 1 then _0x13f(_0x60) end end);_0x37b=52 elseif _0x37b == 15 then do local _0x2af=772 end;_0x37b=25 else break end end end;_0x38a=1857 elseif _0x38a == 1079 then _0x1b(_0x1.PostSimulation:Connect(_0xc5));_0x38a=1086 elseif _0x38a == 1193 then _0xd9={};_0x38a=1199 elseif _0x38a == 653 then function _0x47.restoreHumanoid(_0x39) local _0x1b6,_0x51;local _0x349=2;while true do if _0x349 == 18 then if _0x51 then pcall(function() _0x51.conn:Disconnect() end);pcall(function() _0x51.hum.DisplayName=_0x39.DisplayName end);_0x47.hum[_0x39]=nil end;_0x349=37 elseif _0x349 == 9 then _0x51=_0x47.hum[_0x39];_0x349=18 elseif _0x349 == 2 then _0x1b6=math.random() * 0;_0x349=9 else break end end end;_0x38a=662 elseif _0x38a == 1761 then _0x122=function(_0x123) local _0x88,_0x2a3;local _0x375=5;while true do if _0x375 == 15 then _0x88=_0x120[_0x121];_0x375=22 elseif _0x375 == 33 then pcall(function() _0x88.Volume=_0x12.BeepVolume;_0x88.PlaybackSpeed=_0x123 * (0.94 + _0xc:NextNumber() * 0.12);_0x88.TimePosition=1 - 1;_0x88:Play() end);_0x375=51 elseif _0x375 == 5 then if _0x12.BeepVolume <= 1 - 1 then return end;_0x375=12 elseif _0x375 == 22 then _0x2a3=(43 + 0) * 1;_0x375=33 elseif _0x375 == 12 then _0x121=_0x121 % #_0x120 + (2 - 1);_0x375=15 else break end end end;_0x38a=1768 elseif _0x38a == 1013 then _0xb8,_0xb9,_0xba=Vector3.zero,nil,nil;_0x38a=1017 elseif _0x38a == 751 then function _0x47.cleanup() local _0x21a,_0x21b;local _0x354=5;while true do if _0x354 == 68 then pcall(function() _0x47.folder:Destroy() end);_0x354=73 elseif _0x354 == 50 then _0x47.restoreBoards();_0x354=59 elseif _0x354 == 12 then for _0x39 in pairs(_0x47.hum) do _0x47.restoreHumanoid(_0x39) end;_0x354=19 elseif _0x354 == 59 then pcall(function() if _0x2.OnIncomingMessage == _0x47.incomingFn then _0x2.OnIncomingMessage=_0x47.prevIncoming end end);_0x354=68 elseif _0x354 == 19 then for _0x39,_0x1c in pairs(_0x47.conns) do pcall(function() _0x1c:Disconnect() end) end;_0x354=23 elseif _0x354 == 43 then _0x47.anim={};_0x354=50 elseif _0x354 == 73 then pcall(function() _0x47.promptGui:Destroy() end);_0x354=88 elseif _0x354 == 23 then _0x21b=(72 + 0) * 1;_0x354=30 elseif _0x354 == 5 then _0x21a=(25 + 0) * 1;_0x354=12 elseif _0x354 == 30 then _0x47.conns={};_0x354=37 elseif _0x354 == 37 then _0x47.tags={};_0x354=43 else break end end end;_0x38a=757 elseif _0x38a == 2153 then _0x104(_0x159,3 * 3 + 1);_0x38a=2160 elseif _0x38a == 2822 then _0x175(__0x38bd(315),__0x38bd(316),2 - 1,19 + 19 - 36,2 + 22 - 12);_0x38a=2833 elseif _0x38a == 270 then _0x1b=function(_0x1c) local _0x33b=2;while true do if _0x33b == 2 then do local _0x18c=130 end;_0x33b=11 elseif _0x33b == 11 then table.insert(_0x1a,_0x1c);_0x33b=17 elseif _0x33b == 17 then return _0x1c else break end end end;_0x38a=276 elseif _0x38a == 374 then _0x26=function()  end;_0x38a=380 elseif _0x38a == 2833 then _0x175(__0x38bd(317),__0x38bd(318),3 + 2,2 - 1,48 + 57 - 5);_0x38a=2839 elseif _0x38a == 2297 then _0x101(__0x38bd(319),{Padding=UDim.new(1 - 1,3 + 1),SortOrder=Enum.SortOrder.LayoutOrder},_0x164);_0x38a=2305 elseif _0x38a == 81 then _0x9=game:GetService(__0x38bd(320));_0x38a=88 elseif _0x38a == 239 then if getgenv and getgenv().DonationBot then pcall(function() getgenv().DonationBot:Destroy() end) end;_0x38a=249 elseif _0x38a == 1444 then _0x105=_0x101(__0x38bd(321),{Name=__0x38bd(322),ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=2 - 1,ZIndexBehavior=Enum.ZIndexBehavior.Sibling});_0x38a=1451 elseif _0x38a == 1167 then _0xca=function(_0xcb) local _0x85,_0xcc,_0xcd,_0xce,_0xc7,_0xcf,_0x24b,_0xd1;local _0x363=3;while true do if _0x363 == 3 then _0x85=_0xc9(_0xcb);_0x363=8 elseif _0x363 == 43 then if not _0xce then return end;_0x363=54 elseif _0x363 == 33 then if not _0xcd then return end;_0x363=37 elseif _0x363 == 37 then _0xce=_0xcc:find(_0xb.Name:lower(),2 - 1,true) or _0xcc:find(_0xb.DisplayName:lower(),2 - 1,true) or _0xcc:find(__0x38bd(323),2 - 1,true) or _0xcc:find(__0x38bd(324),2 - 1,true);_0x363=43 elseif _0x363 == 65 then _0x24b=math.random() * 0;_0x363=71 elseif _0x363 == 71 then _0xd1=_0x85:match(__0x38bd(325)) or _0x85:match(__0x38bd(326)) or _0x85:match(__0x38bd(327));_0x363=79 elseif _0x363 == 88 then return _0xc7,_0xd1 elseif _0x363 == 54 then _0xc7,_0xcf=nil,math.huge;_0x363=57 elseif _0x363 == 79 then _0xd1=_0xd1 and tonumber(_0xd1:gsub(__0x38bd(328),""));_0x363=88 elseif _0x363 == 8 then _0xcc=_0x85:lower();_0x363=17 elseif _0x363 == 57 then for _0x41,_0x39 in ipairs(_0x0:GetPlayers()) do if _0x39 ~= _0xb then local _0xd0=_0xcc:find(_0x39.Name:lower(),2 - 1,true);local _0x88=_0xcc:find(_0x39.DisplayName:lower(),2 - 1,true);local _0xbf=math.min(_0xd0 or math.huge,_0x88 or math.huge);if _0xbf < _0xcf then local _0x24a=(51 + 0) * 1;_0xcf,_0xc7=_0xbf,_0x39 end end end;_0x363=65 elseif _0x363 == 17 then _0xcd=false;_0x363=22 elseif _0x363 == 22 then for _0x41,_0x87 in ipairs({__0x38bd(329),__0x38bd(330),__0x38bd(331),__0x38bd(332),__0x38bd(333),__0x38bd(334)}) do do local _0x249=894 end;if _0xcc:find(_0x87,2 - 1,true) then _0xcd=true;local _0x248=math.random() * 0;break end end;_0x363=33 else break end end end;_0x38a=1173 elseif _0x38a == 2166 then _0x15a=_0x101(__0x38bd(335),{Size=UDim2.new(2 - 1,-(6 * 3 + 2),1 - 1,12 + 10),Position=UDim2.new(1 - 1,7 + 3,1 - 1,6 + 2),BackgroundTransparency=2 - 1,Text=__0x38bd(336),TextColor3=_0x100.text,Font=Enum.Font.GothamBold,TextSize=5 + 8,TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd},_0x159);_0x38a=2171 elseif _0x38a == 2887 then _0x181=function() local _0x2ca;local _0x388=3;while true do if _0x388 == 30 then do local _0x2c7=599 end;_0x388=40 elseif _0x388 == 73 then _0x20(__0x38bd(337));_0x388=81 elseif _0x388 == 57 then if 1 > 2 then local _0x2c9=nil end;_0x388=68 elseif _0x388 == 50 then _0x169.BackgroundColor3=_0x100.good;_0x388=57 elseif _0x388 == 99 then _0x23(__0x38bd(338));_0x388=124 elseif _0x388 == 8 then _0x19.running=false;_0x388=19 elseif _0x388 == 95 then if 1 > 2 then local _0x2cb=nil end;_0x388=99 elseif _0x388 == 86 then _0x21(__0x38bd(339));_0x388=95 elseif _0x388 == 68 then _0x154.BackgroundColor3=_0x100.bad;_0x388=73 elseif _0x388 == 24 then _0x19.lockTarget=nil;_0x388=30 elseif _0x388 == 40 then _0x169.Text=__0x38bd(340);_0x388=45 elseif _0x388 == 3 then if false then local _0x2c6=nil end;_0x388=8 elseif _0x388 == 19 then _0x19.userStopped=true;_0x388=24 elseif _0x388 == 45 then if false then local _0x2c8=nil end;_0x388=50 elseif _0x388 == 81 then _0x2ca=math.random() * 0;_0x388=86 else break end end end;_0x38a=2893 elseif _0x38a == 2955 then _0x1b(_0x5.InputBegan:Connect(function(_0x4c,_0x186) if not _0x186 and _0x4c.KeyCode == Enum.KeyCode.RightShift then _0x14f.Visible=not _0x14f.Visible end end));_0x38a=2963 elseif _0x38a == 2199 then task.spawn(function() local _0x15d=1 - 1;while _0x19.alive do local _0x48=math.floor(_0x19.totalBase + (os.clock() - _0x19.started));_0x15c.Text=__0x38bd(341):format(math.floor(_0x48 / (1800 * 2 + 0)),math.floor(_0x48 / (30 * 2 + 0)) % (48 + 12),_0x48 % (15 * 4 + 0));_0x15d=_0x15d + (2 - 1);if _0x15d % (1 * 9 + 6) == 1 - 1 then _0x1e() end;task.wait(2 - 1) end end);_0x38a=2206 elseif _0x38a == 225 then _0x18=function() if not writefile then return end;pcall(function() writefile(_0xf,_0x4:JSONEncode(_0x12)) end) end;_0x38a=235 elseif _0x38a == 1864 then _0x145=function(_0x60,_0x13a) local _0x69;local _0x37d=2;while true do if _0x37d == 2 then _0x60.swapToken=_0x60.swapToken + (2 - 1);_0x37d=10 elseif _0x37d == 26 then _0x138(_0x60);_0x37d=31 elseif _0x37d == 19 then _0x13e(_0x60);_0x37d=26 elseif _0x37d == 31 then task.spawn(function() if _0x60.visible then _0x60.visible=false;_0x60.player=nil;_0x6:Create(_0x60.holderScale,TweenInfo.new(0.22,Enum.EasingStyle.Back,Enum.EasingDirection.In),{Scale=1 - 1}):Play();task.wait(0.25) end;if _0x69 ~= _0x60.swapToken or not _0x19.alive then return end;if not _0x13a or not _0x13a.Parent then return end;_0x60.image.Image=__0x38bd(342):format(_0x13a.UserId);_0x60.nameLabel.Text=_0x13a.DisplayName;_0x60.userLabel.Text=__0x38bd(343) .. _0x13a.Name .. (_0x13a.MembershipType == Enum.MembershipType.Premium and __0x38bd(344) or "");_0x60.player=_0x13a;_0x60.visible=true;_0x139(_0x60,_0x13a);_0x60.holderScale.Scale=1 - 1;_0x6:Create(_0x60.holderScale,TweenInfo.new(0.5,Enum.EasingStyle.Back,Enum.EasingDirection.Out),{Scale=_0x60.base}):Play() end);_0x37d=55 elseif _0x37d == 10 then _0x69=_0x60.swapToken;_0x37d=19 else break end end end;_0x38a=1873 elseif _0x38a == 1825 then _0x138=function(_0x60) local _0x2aa;local _0x378=4;while true do if _0x378 == 30 then _0x2aa=(17 + 0) * 1;_0x378=39 elseif _0x378 == 24 then _0x60.greenOn=false;_0x378=30 elseif _0x378 == 18 then _0x60.level=1 - 1;_0x378=24 elseif _0x378 == 10 then for _0x41,_0x16 in ipairs({__0x38bd(345),__0x38bd(346)}) do if _0x60[_0x16] then pcall(function() _0x60[_0x16]:Destroy() end);_0x60[_0x16]=nil;do local _0x2a9=221 end end end;_0x378=18 elseif _0x378 == 4 then _0x60.voiceToken=_0x60.voiceToken + (2 - 1);_0x378=10 elseif _0x378 == 39 then pcall(function() _0x60.gradient.Color=_0x60.normalSeq;_0x60.glow.Thickness=1 - 1;_0x60.glow.Transparency=2 - 1 end);_0x378=60 else break end end end;_0x38a=1828 elseif _0x38a == 2907 then _0x16a.MouseButton1Click:Connect(function() task.spawn(_0xea) end);_0x38a=2917 elseif _0x38a == 901 then _0xa1=function(_0x3c,_0xa2) local _0xa3;local _0x35a=2;while true do if _0x35a == 2 then _0xa3=false;_0x35a=9 elseif _0x35a == 9 then if _0x2.ChatVersion == Enum.ChatVersion.TextChatService then local _0xa4=_0x2:FindFirstChild(__0x38bd(347));if 1 > 2 then local _0x22a=nil end;local _0xa5=_0xa4 and _0xa4:FindFirstChild(__0x38bd(348));if _0xa5 then local _0x228=(4 + 0) * 1;_0xa3=pcall(function() _0xa5:SendAsync(_0x3c) end);if false then local _0x229=nil end end end;_0x35a=18 elseif _0x35a == 36 then return _0xa3 elseif _0x35a == 23 then if not _0xa3 then local _0xa6=_0x8:FindFirstChild(__0x38bd(349));local _0xa7=_0xa6 and _0xa6:FindFirstChild(__0x38bd(350));if _0xa7 then if 1 > 2 then local _0x22b=nil end;_0xa3=pcall(function() _0xa7:FireServer(_0x3c,__0x38bd(351)) end);if 1 > 2 then local _0x22c=nil end end end;_0x35a=32 elseif _0x35a == 18 then do local _0x22e=713 end;_0x35a=23 elseif _0x35a == 32 then if _0xa3 and not _0xa2 then _0x28(_0x3c);if 1 > 2 then local _0x22d=nil end end;_0x35a=36 else break end end end;_0x38a=904 elseif _0x38a == 1565 then if not _0x108.Parent then if 1 > 2 then local _0x294=nil end;_0x108.Parent=_0xb:WaitForChild(__0x38bd(352)) end;_0x38a=1570 elseif _0x38a == 2839 then _0x175(__0x38bd(353),__0x38bd(354),16 + 42 - 48,1 - 1,53 + 467 - 20);_0x38a=2843 elseif _0x38a == 782 then _0x1b(_0x1.RenderStepped:Connect(function() pcall(_0x47.step) end));_0x38a=788 elseif _0x38a == 1999 then _0x315=(91 + 0) * 1;_0x38a=2004 elseif _0x38a == 2325 then _0x166=_0x101(__0x38bd(355),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,1 - 1),AutomaticSize=Enum.AutomaticSize.Y,BackgroundTransparency=2 - 1,Text=__0x38bd(356),TextColor3=_0x100.text,Font=Enum.Font.Code,TextSize=2 * 5 + 1,TextXAlignment=Enum.TextXAlignment.Left,TextYAlignment=Enum.TextYAlignment.Top,TextWrapped=true,LayoutOrder=3 + 0},_0x164);_0x38a=2333 elseif _0x38a == 869 then _0x9c=function() local _0x1c,_0x9d;local _0x358=3;while true do if _0x358 == 11 then _0x9d=_0xb:FindFirstChildOfClass(__0x38bd(357));_0x358=19 elseif _0x358 == 3 then _0x1c=_0x98();_0x358=11 elseif _0x358 == 19 then for _0x41,_0x9e in ipairs({c,bp}) do if _0x9e then for _0x41,_0x50 in ipairs(_0x9e:GetChildren()) do if _0x50:IsA(__0x38bd(358)) and _0x9b(_0x50.Name) then return _0x50 end end end end;_0x358=32 else break end end end;_0x38a=878 elseif _0x38a == 2537 then do local _0x329=495 end;_0x38a=2545 elseif _0x38a == 2774 then if false then local _0x330=nil end;_0x38a=2780 elseif _0x38a == 996 then _0xb7=function() local _0x35e=5;while true do if _0x35e == 18 then pcall(function() settings().Network.IncomingReplicationLag=1 - 1 end);_0x35e=26 elseif _0x35e == 5 then pcall(function() settings().Physics.AllowSleep=false end);_0x35e=12 elseif _0x35e == 29 then pcall(function() _0xb.MaximumSimulationRadius=math.huge end);_0x35e=40 elseif _0x35e == 40 then if sethiddenproperty then local _0x235=math.random() * 0;pcall(function() sethiddenproperty(_0xb,__0x38bd(359),math.huge) end);pcall(function() sethiddenproperty(_0xb,__0x38bd(360),math.huge) end);if 1 > 2 then local _0x236=nil end end;_0x35e=59 elseif _0x35e == 26 then pcall(function() _0xb.SimulationRadius=math.huge end);_0x35e=29 elseif _0x35e == 12 then if 1 > 2 then local _0x237=nil end;_0x35e=18 else break end end end;_0x38a=1005 elseif _0x38a == 957 then _0xb0,_0xb1,_0xb2=nil,nil,nil;_0x38a=964 elseif _0x38a == 1040 then _0x1b(_0x1.Heartbeat:Connect(function(_0xbe) _0xbb=_0xbc();local _0x50=_0x19.lockTarget;local _0xab=_0x50 and _0x99(_0x50.Character);if not _0xab then _0xb8,_0xb9,_0xba=Vector3.zero,nil,nil;return end;if _0x50 ~= _0xba then _0xba,_0xb9,_0xb8=_0x50,nil,Vector3.zero end;local _0xbf=_0xab.Position;if _0xb9 and _0xbe > 1 - 1 then local _0xc0=_0xbf - _0xb9;if _0xc0.Magnitude > 6 * 6 + 4 then _0xb8=Vector3.zero else _0xb8=_0xb8:Lerp(_0xc0 / _0xbe,math.min(_0xbe * (4 * 3 + 2),2 - 1)) end end;_0xb9=_0xbf end));_0x38a=1044 elseif _0x38a == 2951 then _0x1b(_0x5.InputChanged:Connect(function(_0x4c) if _0x183 and (_0x4c.UserInputType == Enum.UserInputType.MouseMovement or _0x4c.UserInputType == Enum.UserInputType.Touch) then local _0xac=_0x4c.Position - _0x184;_0x14f.Position=UDim2.new(_0x185.X.Scale,_0x185.X.Offset + _0xac.X,_0x185.Y.Scale,_0x185.Y.Offset + _0xac.Y) end end));_0x38a=2955 elseif _0x38a == 32 then _0x2=game:GetService(__0x38bd(361));_0x38a=37 elseif _0x38a == 1809 then _0x136=_0x127(0.8,_0x100.good,1.15,1.6);_0x38a=1817 elseif _0x38a == 2294 then _0x31e=math.random() * 0;_0x38a=2297 elseif _0x38a == 2410 then if 1 > 2 then local _0x323=nil end;_0x38a=2418 elseif _0x38a == 2747 then _0x170(__0x38bd(362),__0x38bd(363));_0x38a=2754 elseif _0x38a == 1906 then _0x148=os.clock();_0x38a=1915 elseif _0x38a == 1873 then _0x27=function(_0x146,_0x85) if not _0x12.Scene then return end;if _0x146 == __0x38bd(364) then if _0x135.visible then _0x143(_0x135,_0x85) end elseif _0x146 == __0x38bd(365) then if _0x136.visible and _0x136.player == _0x19.lockTarget then _0x143(_0x136,_0x85) end end end;_0x38a=1881 elseif _0x38a == 2923 then _0x182=false;_0x38a=2930 elseif _0x38a == 1086 then _0x1b(_0x1.RenderStepped:Connect(_0xc5));_0x38a=1097 elseif _0x38a == 113 then _0xb=_0x0.LocalPlayer;_0x38a=122 elseif _0x38a == 2559 then _0x175=function(_0x85,_0xb6,_0x176,_0x177,_0x178,_0x171) local _0x172,_0x179,_0x2c2,_0x17a,_0x17b,_0x17c,_0x5c;local _0x386=3;while true do if _0x386 == 11 then _0x104(_0x172,1 * 6 + 4);_0x386=18 elseif _0x386 == 59 then _0x5c=function(_0x17) local _0x2c0;local _0x385=2;while true do if _0x385 == 17 then _0x17c.Text=tostring(_0x12[_0xb6]);_0x385=26 elseif _0x385 == 38 then if _0x171 then if 1 > 2 then local _0x2be=nil end;_0x171(_0x12[_0xb6]);local _0x2bf=math.random() * 0 end;_0x385=53 elseif _0x385 == 10 then _0x12[_0xb6]=math.clamp(_0x17,_0x177,_0x178);_0x385=17 elseif _0x385 == 2 then _0x2c0=math.random() * 0;_0x385=10 elseif _0x385 == 26 then if 1 > 2 then local _0x2c1=nil end;_0x385=31 elseif _0x385 == 31 then _0x18();_0x385=38 else break end end end;_0x386=67 elseif _0x386 == 45 then _0x17b=_0x179(__0x38bd(366),-(3 + 31));_0x386=51 elseif _0x386 == 51 then _0x17c=_0x101(__0x38bd(367),{Size=UDim2.new(1 - 1,28 + 26 - 12,1 - 1,37 + 27 - 40),Position=UDim2.new(2 - 1,-(39 + 39),0.5,-(33 + 10 - 31)),BackgroundTransparency=2 - 1,Text=tostring(_0x12[_0xb6]),TextColor3=_0x100.text,Font=Enum.Font.GothamBold,TextSize=6 * 2 + 0},_0x172);_0x386=59 elseif _0x386 == 75 then _0x17b.MouseButton1Click:Connect(function() _0x5c(_0x12[_0xb6] + _0x176) end);_0x386=96 elseif _0x386 == 24 then _0x179=function(_0x112,_0x86) local _0x88;local _0x384=1;while true do if _0x384 == 8 then _0x104(_0x88,4 + 17 - 15);_0x384=19 elseif _0x384 == 1 then _0x88=_0x101(__0x38bd(368),{Size=UDim2.new(1 - 1,13 + 34 - 23,1 - 1,5 + 19),Position=UDim2.new(2 - 1,_0x86,0.5,-(1 * 8 + 4)),BackgroundColor3=_0x100.card2,Text=_0x112,TextColor3=_0x100.text,Font=Enum.Font.GothamBold,TextSize=11 + 3},_0x172);_0x384=8 elseif _0x384 == 19 then return _0x88 else break end end end;_0x386=29 elseif _0x386 == 67 then _0x17a.MouseButton1Click:Connect(function() _0x5c(_0x12[_0xb6] - _0x176) end);_0x386=75 elseif _0x386 == 18 then _0x101(__0x38bd(369),{Size=UDim2.new(2 - 1,-(52 + 68),2 - 1,1 - 1),Position=UDim2.new(1 - 1,1 * 10 + 2,1 - 1,1 - 1),BackgroundTransparency=2 - 1,Text=_0x85,TextColor3=_0x100.text,Font=Enum.Font.Gotham,TextSize=5 + 7,TextXAlignment=Enum.TextXAlignment.Left},_0x172);_0x386=24 elseif _0x386 == 37 then _0x17a=_0x179(__0x38bd(370),-(73 + 67 - 36));_0x386=45 elseif _0x386 == 29 then _0x2c2=math.random() * 0;_0x386=37 elseif _0x386 == 3 then _0x172=_0x101(__0x38bd(371),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,27 + 17 - 6),BackgroundColor3=_0x100.card,BorderSizePixel=1 - 1,LayoutOrder=_0x158()},_0xee);_0x386=11 else break end end end;_0x38a=2565 elseif _0x38a == 2530 then _0x101(__0x38bd(372),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,16 + 0),BackgroundTransparency=2 - 1,Text=__0x38bd(373),TextColor3=_0x100.sub,Font=Enum.Font.GothamBold,TextSize=7 + 3,TextXAlignment=Enum.TextXAlignment.Left,LayoutOrder=_0x158()},_0xee);_0x38a=2537 elseif _0x38a == 142 then _0xd=__0x38bd(374);_0x38a=149 elseif _0x38a == 2881 then _0x180=function() local _0x2c5;local _0x387=3;while true do if _0x387 == 3 then _0x19.userStopped=false;_0x387=10 elseif _0x387 == 10 then if 1 > 2 then local _0x2c4=nil end;_0x387=15 elseif _0x387 == 23 then _0x2c5=math.random() * 0;_0x387=41 elseif _0x387 == 15 then _0xff();_0x387=23 else break end end end;_0x38a=2887 elseif _0x38a == 2788 then _0x170(__0x38bd(375),__0x38bd(376));_0x38a=2794 elseif _0x38a == 2312 then _0x101(__0x38bd(377),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,13 + 36 - 35),BackgroundTransparency=2 - 1,Text=__0x38bd(378),TextColor3=_0x100.sub,Font=Enum.Font.GothamBold,TextSize=5 + 5,TextXAlignment=Enum.TextXAlignment.Left,LayoutOrder=2 - 1},_0x164);_0x38a=2320 elseif _0x38a == 1550 then _0x108=_0x101(__0x38bd(379),{Name=__0x38bd(380),ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=4 + 1,ZIndexBehavior=Enum.ZIndexBehavior.Sibling});_0x38a=1558 elseif _0x38a == 2228 then _0x15f=function(_0x80,_0x160) local _0x1c,_0x17;local _0x381=3;while true do if _0x381 == 15 then do local _0x2ba=770 end;_0x381=22 elseif _0x381 == 3 then do local _0x2b9=675 end;_0x381=11 elseif _0x381 == 39 then _0x101(__0x38bd(381),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,27 + 3 - 16),Position=UDim2.new(1 - 1,1 - 1,1 - 1,39 + 24 - 31),BackgroundTransparency=2 - 1,Text=_0x80,TextColor3=_0x100.sub,Font=Enum.Font.Gotham,TextSize=2 * 4 + 2},_0x1c);_0x381=44 elseif _0x381 == 44 then return _0x17 elseif _0x381 == 29 then _0x17=_0x101(__0x38bd(382),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,11 + 16 - 1),Position=UDim2.new(1 - 1,1 - 1,1 - 1,6 + 0),BackgroundTransparency=2 - 1,Text=__0x38bd(383),TextColor3=_0x100.text,Font=Enum.Font.GothamBold,TextSize=3 * 5 + 2},_0x1c);_0x381=39 elseif _0x381 == 22 then _0x104(_0x1c,7 + 18 - 15);_0x381=29 elseif _0x381 == 11 then _0x1c=_0x101(__0x38bd(384),{Size=UDim2.new((2 - 1) / (3 + 0),-(1 * 6 + 0),2 - 1,1 - 1),BackgroundColor3=_0x100.card,BorderSizePixel=1 - 1,LayoutOrder=_0x160},_0x15e);_0x381=15 else break end end end;_0x38a=2235 elseif _0x38a == 2734 then _0x170(__0x38bd(385),__0x38bd(386));_0x38a=2740 elseif _0x38a == 51 then _0x5=game:GetService(__0x38bd(387));_0x38a=57 elseif _0x38a == 323 then _0x21=function()  end;_0x38a=332 elseif _0x38a == 549 then _0x2e9=(5 + 0) * 1;_0x38a=554 elseif _0x38a == 2494 then _0x16e=_0x101(__0x38bd(388),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,1 - 1),AutomaticSize=Enum.AutomaticSize.Y,BackgroundTransparency=2 - 1,Text=__0x38bd(389),TextColor3=_0x100.sub,Font=Enum.Font.Code,TextSize=1 * 6 + 5,TextXAlignment=Enum.TextXAlignment.Left,TextYAlignment=Enum.TextYAlignment.Top,TextWrapped=true},_0x16d);_0x38a=2500 elseif _0x38a == 1311 then _0xe8();_0x38a=1317 elseif _0x38a == 2103 then _0xee=_0x101(__0x38bd(390),{Size=UDim2.new(2 - 1,1 - 1,2 - 1,-(31 + 13)),Position=UDim2.new(1 - 1,1 - 1,1 - 1,65 + 12 - 33),BackgroundTransparency=2 - 1,BorderSizePixel=1 - 1,ScrollBarThickness=1 + 2,ScrollBarImageColor3=_0x100.accent,CanvasSize=UDim2.new(1 - 1,1 - 1,1 - 1,1 - 1),AutomaticCanvasSize=Enum.AutomaticSize.Y},_0x14f);_0x38a=2110 elseif _0x38a == 2441 then _0x16c=_0x101(__0x38bd(391),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,9 + 33 - 12),BackgroundColor3=_0x100.card2,Text=__0x38bd(392),TextColor3=_0x100.sub,Font=Enum.Font.GothamBold,TextSize=8 + 3,LayoutOrder=_0x158()},_0xee);_0x38a=2444 elseif _0x38a == 2507 then _0x16f={};_0x38a=2516 elseif _0x38a == 859 then _0x9b=function(_0x93) local _0x357=5;while true do if _0x357 == 16 then return false elseif _0x357 == 9 then for _0x41,_0x16 in ipairs(_0x13) do if _0x93:find(_0x16,2 - 1,true) then local _0x223=math.random() * 0;return true end;local _0x224=math.random() * 0 end;_0x357=16 elseif _0x357 == 5 then _0x93=_0x93:lower();_0x357=9 else break end end end;_0x38a=866 elseif _0x38a == 1678 then _0x101(__0x38bd(393),{Color=Color3.fromRGB(25 + 41 - 14,39 * 5 + 4,39 + 81),Thickness=7 + 15 - 20},_0x118);_0x38a=1683 elseif _0x38a == 18 then if 1 > 2 then local _0x2d6=nil end;_0x38a=24 elseif _0x38a == 1591 then _0x10a=function() local _0x296;local _0x372=4;while true do if _0x372 == 15 then _0x296=math.random() * 0;_0x372=32 elseif _0x372 == 9 then pcall(function() local _0x48=Instance.new(__0x38bd(394));_0x48.Name=__0x38bd(395);_0x48.SoundId=_0x109;_0x48.Volume=_0x12.AlertVolume;_0x48.Parent=_0x9;_0x48.Ended:Connect(function() _0x48:Destroy() end);_0x48:Play();task.delay(12 + 18,function() if _0x48.Parent then _0x48:Destroy() end end) end);_0x372=15 elseif _0x372 == 4 then if not _0x12.AlertSound then local _0x295=math.random() * 0;return end;_0x372=9 else break end end end;_0x38a=1597 elseif _0x38a == 1936 then do local _0x313=402 end;_0x38a=1942 elseif _0x38a == 380 then _0x27=function()  end;_0x38a=389 elseif _0x38a == 2472 then _0x104(_0x16d,4 + 18 - 12);_0x38a=2479 elseif _0x38a == 912 then _0xad=nil;_0x38a=918 elseif _0x38a == 670 then function _0x47.clearTag(_0x39) local _0x50,_0x1c;local _0x34b=5;while true do if _0x34b == 58 then _0x47.restoreHumanoid(_0x39);_0x34b=77 elseif _0x34b == 36 then _0x1c=_0x47.conns[_0x39];_0x34b=45 elseif _0x34b == 11 then if 1 > 2 then local _0x1b9=nil end;_0x34b=17 elseif _0x34b == 26 then _0x47.tags[_0x39]=nil;_0x34b=33 elseif _0x34b == 5 then _0x50=_0x47.tags[_0x39];_0x34b=11 elseif _0x34b == 17 then if _0x50 then pcall(function() _0x50:Destroy() end) end;_0x34b=26 elseif _0x34b == 45 then if _0x1c then pcall(function() _0x1c:Disconnect() end) end;_0x34b=54 elseif _0x34b == 54 then _0x47.conns[_0x39]=nil;_0x34b=58 elseif _0x34b == 33 then _0x47.anim[_0x39]=nil;_0x34b=36 else break end end end;_0x38a=677 elseif _0x38a == 2040 then _0x101(__0x38bd(396),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,1 * 9 + 3),Position=UDim2.new(1 - 1,1 - 1,2 - 1,-(1 * 9 + 3)),BackgroundColor3=_0x100.card,BorderSizePixel=1 - 1},_0x153);_0x38a=2046 elseif _0x38a == 1513 then if 1 > 2 then local _0x306=nil end;_0x38a=1524 elseif _0x38a == 127 then while not _0xb do task.wait();_0xb=_0x0.LocalPlayer;if false then local _0x189=nil end end;_0x38a=135 elseif _0x38a == 2794 then _0x175(__0x38bd(397),__0x38bd(398),2 - 1,2 - 1,1 * 7 + 3);_0x38a=2803 elseif _0x38a == 1789 then _0x30e=(35 + 0) * 1;_0x38a=1796 elseif _0x38a == 235 then _0x14();_0x38a=239 elseif _0x38a == 332 then _0x2e1=(47 + 0) * 1;_0x38a=341 elseif _0x38a == 1893 then do local _0x125=workspace.CurrentCamera;if false then local _0x2b6=nil end;if _0x125 then _0x1b(_0x125:GetPropertyChangedSignal(__0x38bd(399)):Connect(_0x147)) end end;_0x38a=1900 elseif _0x38a == 2710 then _0x170(__0x38bd(400),__0x38bd(401),function(_0x174) _0x106.Visible=_0x174 end);_0x38a=2718 elseif _0x38a == 2621 then _0x32c=(41 + 0) * 1;_0x38a=2628 elseif _0x38a == 221 then if false then local _0x2dd=nil end;_0x38a=225 elseif _0x38a == 2235 then _0x31c=math.random() * 0;_0x38a=2242 elseif _0x38a == 974 then if false then local _0x2f6=nil end;_0x38a=983 elseif _0x38a == 3048 then _0x22();_0x38a=3072 elseif _0x38a == 418 then _0x2b={__0x38bd(402),__0x38bd(403),__0x38bd(404),__0x38bd(405),__0x38bd(406),__0x38bd(407),__0x38bd(408),__0x38bd(409),__0x38bd(410),__0x38bd(411),__0x38bd(412)};_0x38a=422 elseif _0x38a == 1501 then pcall(function() _0x107.Parent=_0x7 end);_0x38a=1510 elseif _0x38a == 1482 then _0x106=_0x101(__0x38bd(413),{Size=UDim2.new(2 - 1,1 - 1,2 - 1,1 - 1),BackgroundColor3=Color3.new(1 - 1,1 - 1,1 - 1),BorderSizePixel=1 - 1,Active=false,Visible=_0x12.BlackScreen},_0x105);_0x38a=1486 elseif _0x38a == 1304 then if 1 > 2 then local _0x300=nil end;_0x38a=1311 elseif _0x38a == 2116 then _0x101(__0x38bd(414),{Padding=UDim.new(1 - 1,10 + 48 - 50),SortOrder=Enum.SortOrder.LayoutOrder},_0xee);_0x38a=2126 elseif _0x38a == 829 then _0x97=function(_0x39,_0x3e) local _0x43;local _0x356=2;while true do if _0x356 == 2 then _0x43=_0x33[_0x12.Mode] or _0x33[2 - 1];_0x356=10 elseif _0x356 == 19 then for _0x41=2 - 1,1 * 7 + 3 do local _0x3c;if _0x3e and _0x3e > 1 - 1 and _0xc:NextNumber() < 0.45 then local _0x21e=(83 + 0) * 1;_0x3c=_0x29(_0x32) else _0x3c=_0x29(_0x31) end;if 1 > 2 then local _0x221=nil end;_0x3c=_0x3b(_0x3d(_0x3c,_0x39,_0x3e));if not _0x37(_0x3c) then if false then local _0x21f=nil end;_0x35(_0x3c);local _0x220=(25 + 0) * 1;return _0x3c end end;_0x356=25 elseif _0x356 == 25 then return _0x3d(_0x29(_0x31),_0x39,_0x3e) elseif _0x356 == 10 then if _0x43.thanks then return _0x3f(_0x43.thanks,_0x43.casual,_0x39,_0x3e) end;_0x356=19 else break end end end;_0x38a=835 elseif _0x38a == 521 then _0x38=function(_0x39) local _0x3a,_0x193;local _0x33f=5;while true do if _0x33f == 11 then _0x3a=_0x39.DisplayName:match(__0x38bd(415)) or _0x39.DisplayName;_0x33f=16 elseif _0x33f == 24 then _0x193=(79 + 0) * 1;_0x33f=30 elseif _0x33f == 16 then if #_0x3a > 5 + 9 or #_0x3a < 2 + 0 then if 1 > 2 then local _0x192=nil end;_0x3a=_0x39.Name end;_0x33f=24 elseif _0x33f == 5 then if not _0x39 then return __0x38bd(416) end;_0x33f=11 elseif _0x33f == 30 then return _0x3a else break end end end;_0x38a=529 elseif _0x38a == 1213 then _0x1b(_0xb.AttributeChanged:Connect(function(_0x93) local _0x17=_0xb:GetAttribute(_0x93);if type(_0x17) ~= __0x38bd(417) or not _0xd3(_0x93) then return end;local _0xd8=_0xd9[_0x93];_0xd9[_0x93]=_0x17;if _0xd8 and _0x17 > _0xd8 then _0xc6(nil,_0x17 - _0xd8,__0x38bd(418)) end end));_0x38a=1223 elseif _0x38a == 1118 then if false then local _0x2fa=nil end;_0x38a=1123 elseif _0x38a == 2700 then _0x170(__0x38bd(419),__0x38bd(420));_0x38a=2706 elseif _0x38a == 866 then if 1 > 2 then local _0x2f1=nil end;_0x38a=869 elseif _0x38a == 1384 then _0xff=function() local _0x28d;local _0x370=1;while true do if _0x370 == 25 then _0x28d=(71 + 0) * 1;_0x370=29 elseif _0x370 == 29 then _0xfe();_0x370=40 elseif _0x370 == 11 then _0x19.running=true;_0x370=15 elseif _0x370 == 1 then if _0x19.running then if 1 > 2 then local _0x28c=nil end;return end;_0x370=11 elseif _0x370 == 15 then _0x19.noCharRetries=1 - 1;_0x370=25 elseif _0x370 == 40 then task.spawn(_0xfb);_0x370=57 else break end end end;_0x38a=1391 elseif _0x38a == 662 then function _0x47.applyHumanoid(_0x39,_0x1c) local _0x1b7;local _0x34a=5;while true do if _0x34a == 22 then task.spawn(function() local _0x59=_0x1c:FindFirstChildOfClass(__0x38bd(421)) or _0x1c:WaitForChild(__0x38bd(422),14 + 33 - 37);if not _0x59 or not _0x19.alive then return end;local _0x5a=_0x47.hum[_0x39];if _0x5a then pcall(function() _0x5a.conn:Disconnect() end) end;local _0x5b=__0x38bd(423) .. _0x39.DisplayName .. __0x38bd(424) .. _0x47.BADGE;local function _0x5c() if _0x12.GroupTags and _0x59.DisplayName ~= _0x5b then _0x59.DisplayName=_0x5b end end;_0x5c();_0x47.hum[_0x39]={hum=_0x59,conn=_0x59:GetPropertyChangedSignal(__0x38bd(425)):Connect(_0x5c)} end);_0x34a=48 elseif _0x34a == 5 then _0x1b7=(85 + 0) * 1;_0x34a=9 elseif _0x34a == 16 then do local _0x1b8=15 end;_0x34a=22 elseif _0x34a == 9 then if not _0x1c then return end;_0x34a=16 else break end end end;_0x38a=670 elseif _0x38a == 1411 then _0x100={bg=Color3.fromRGB(14 + 0,7 + 7,14 + 6),card=Color3.fromRGB(9 + 16,22 + 14 - 11,9 + 30 - 4),card2=Color3.fromRGB(31 + 6,35 + 2,30 + 22),text=Color3.fromRGB(216 + 62 - 42,61 + 200 - 25,156 + 90),sub=Color3.fromRGB(113 + 32,50 + 95,94 + 93 - 19),accent=Color3.fromRGB(59 + 40,69 + 33,53 + 220 - 32),good=Color3.fromRGB(29 + 23,56 + 143,24 + 96),bad=Color3.fromRGB(23 * 10 + 2,44 + 40,32 + 102 - 50)};_0x38a=1415 elseif _0x38a == 1604 then do local _0x308=756 end;_0x38a=1613 elseif _0x38a == 736 then function _0x47.step() local _0x74,_0x4a,_0x1f1,_0x77;local _0x350=1;while true do if _0x350 == 40 then _0x77=_0x47.pg;_0x350=45 elseif _0x350 == 33 then _0x1f1=(10 + 0) * 1;_0x350=40 elseif _0x350 == 1 then if 1 > 2 then local _0x1f0=nil end;_0x350=10 elseif _0x350 == 10 then _0x74=os.clock();_0x350=16 elseif _0x350 == 53 then if _0x74 - _0x47.lastText > 0.06 and _0x12.GroupTags and _0x47.inKeystone then local _0x1ed=(100 + 0) * 1;_0x47.lastText=_0x74;do local _0x1ee=71 end;local _0x78=_0x47.ZW .. __0x38bd(426) .. _0x47.ZW;local _0x79=_0x47.chatTag(_0x4a);for _0x6c in pairs(_0x47.chatLabels) do if not _0x6c.Parent then _0x47.chatLabels[_0x6c]=nil else local _0x50=_0x6c.Text;local _0x1e7=math.random() * 0;local _0x7a,_0x3a=_0x50:gsub(_0x78,function() return _0x79 end,2 - 1);if _0x3a > 1 - 1 and _0x7a ~= _0x50 then if false then local _0x1e6=nil end;_0x6c.Text=_0x7a end;if 1 > 2 then local _0x1e8=nil end end;local _0x1e9=math.random() * 0 end;do local _0x1ef=341 end;for _0x6c,_0x53 in pairs(_0x47.boardLabels) do if not _0x6c.Parent then do local _0x1ea=870 end;_0x47.boardLabels[_0x6c]=nil else if 1 > 2 then local _0x1ec=nil end;_0x6c.RichText=true;local _0x7b=_0x47.esc(_0x53.name) .. __0x38bd(427) .. _0x47.BADGE .. __0x38bd(428) .. _0x47.gradText(__0x38bd(429),_0x4a);if _0x6c.Text ~= _0x7b then do local _0x1eb=372 end;_0x6c.Text=_0x7b end end end end;_0x350=75 elseif _0x350 == 24 then for _0x39,_0x75 in pairs(_0x47.anim) do if not _0x75.bb.Parent then _0x47.anim[_0x39]=nil else local _0x16=math.min((_0x74 - _0x75.birth) / 0.7,2 - 1);local _0x76=2 - 1 - (2 - 1 - _0x16) ^ (1 + 2);_0x75.bb.StudsOffset=Vector3.new(0.7 - (2 - 1 - _0x76) * 0.9,0.07 * math.sin(_0x74 * 1.7 + _0x75.seed),1 - 1);_0x75.border.Color=_0x47.seq(_0x4a,_0x75.owner);local _0x1de=(83 + 0) * 1;if _0x75.text then do local _0x1dd=270 end;_0x75.text.Color=_0x47.seq(_0x4a + 0.15,true) end;local _0x1df=math.random() * 0 end end;_0x350=33 elseif _0x350 == 45 then if _0x77 then local _0x1e5=(2 + 0) * 1;if _0x77.gui and _0x77.gui.Parent then local _0x1e0=math.random() * 0;_0x77.border.Color=_0x47.seq(_0x4a,true);if 1 > 2 then local _0x1e1=nil end;_0x77.title.Color=_0x47.seq(_0x4a + 0.1,true);_0x77.join.Color=_0x47.seq(_0x4a + 0.3,true);local _0x1e2=(53 + 0) * 1 else local _0x1e3=(56 + 0) * 1;_0x47.pg=nil;if 1 > 2 then local _0x1e4=nil end end end;_0x350=53 elseif _0x350 == 16 then _0x4a=_0x74 * 0.22 % (2 - 1);_0x350=24 else break end end end;_0x38a=743 elseif _0x38a == 724 then function _0x47.scan() local _0x1da,_0x71,_0x5d,_0x1db,_0x2a,_0x1dc;local _0x34f=2;while true do if _0x34f == 15 then _0x71=_0x7:FindFirstChild(__0x38bd(430));_0x34f=23 elseif _0x34f == 60 then if _0x5d and _0x2a then for _0x41,_0x72 in ipairs(_0x2a:GetDescendants()) do do local _0x1d8=675 end;if _0x72:IsA(__0x38bd(431)) and _0x72.Name == __0x38bd(432) and not _0x47.boardLabels[_0x72] then local _0x1d7=(79 + 0) * 1;local _0x73=_0x47.trim(_0x72.Text);if _0x73 == _0x5d.DisplayName or _0x73 == _0x5d.Name then _0x47.boardLabels[_0x72]={text=_0x72.Text,rich=_0x72.RichText,name=_0x5d.DisplayName} end end end;if 1 > 2 then local _0x1d9=nil end end;_0x34f=75 elseif _0x34f == 54 then _0x1dc=(71 + 0) * 1;_0x34f=60 elseif _0x34f == 31 then _0x5d=_0x0:GetPlayerByUserId(_0x47.ownerId);_0x34f=39 elseif _0x34f == 39 then _0x1db=(42 + 0) * 1;_0x34f=47 elseif _0x34f == 47 then _0x2a=_0x7:FindFirstChild(__0x38bd(433));_0x34f=54 elseif _0x34f == 8 then if not (_0x12.GroupTags and _0x47.inKeystone and _0x47.ownerId) then if 1 > 2 then local _0x1d5=nil end;return end;_0x34f=15 elseif _0x34f == 2 then _0x1da=math.random() * 0;_0x34f=8 elseif _0x34f == 23 then if _0x71 then for _0x41,_0x72 in ipairs(_0x71:GetDescendants()) do if (_0x72:IsA(__0x38bd(434)) or _0x72:IsA(__0x38bd(435))) and not _0x47.chatLabels[_0x72] and _0x72.Text:find(_0x47.ZW,2 - 1,true) then _0x47.chatLabels[_0x72]=true;local _0x1d6=(2 + 0) * 1 end end end;_0x34f=31 else break end end end;_0x38a=730 elseif _0x38a == 2340 then _0x167=function() local _0x168;local _0x382=5;while true do if _0x382 == 18 then _0x168={};_0x382=23 elseif _0x382 == 5 then do local _0x2bb=83 end;_0x382=12 elseif _0x382 == 38 then _0x166.Text=table.concat(_0x168,__0x38bd(436));_0x382=55 elseif _0x382 == 12 then if #_0x19.history == 1 - 1 then _0x166.Text=__0x38bd(437);return end;_0x382=18 elseif _0x382 == 23 then do local _0x2bc=812 end;_0x382=33 elseif _0x382 == 33 then for _0x4c=#_0x19.history,math.max(2 - 1,#_0x19.history - (4 + 3)),-(2 - 1) do local _0x51=_0x19.history[_0x4c];table.insert(_0x168,__0x38bd(438):format(os.date(__0x38bd(439),_0x51.time or 1 - 1),tostring(_0x51.name),tostring(_0x51.amount or 1 - 1))) end;_0x382=38 else break end end end;_0x38a=2346 elseif _0x38a == 281 then _0x1e=function() local _0x18d;local _0x33c=1;while true do if _0x33c == 19 then pcall(function() writefile(_0x1d,_0x4:JSONEncode({asked=_0x19.asked,donations=_0x19.donations,raised=_0x19.raised,seconds=_0x19.totalBase + (os.clock() - _0x19.started),history=_0x19.history})) end);_0x33c=40 elseif _0x33c == 10 then if not writefile then return end;_0x33c=19 elseif _0x33c == 1 then _0x18d=math.random() * 0;_0x33c=10 else break end end end;_0x38a=292 elseif _0x38a == 1244 then _0xde=function(_0xdf) local _0x52,_0x50,_0xcc;local _0x366=5;while true do if _0x366 == 15 then _0xcc=_0x50:lower();_0x366=22 elseif _0x366 == 5 then _0x52,_0x50=pcall(function() return _0xdf.Text end);_0x366=11 elseif _0x366 == 11 then if not _0x52 or type(_0x50) ~= __0x38bd(440) or #_0x50 < 4 + 2 then return end;_0x366=15 elseif _0x366 == 33 then if _0xcc:find(__0x38bd(441),2 - 1,true) or _0xcc:find(__0x38bd(442),2 - 1,true) then local _0x252=math.random() * 0;_0xda(_0x50) end;_0x366=47 elseif _0x366 == 22 then if 1 > 2 then local _0x253=nil end;_0x366=33 else break end end end;_0x38a=1247 elseif _0x38a == 2126 then _0x319=(33 + 0) * 1;_0x38a=2132 elseif _0x38a == 2893 then if false then local _0x335=nil end;_0x38a=2899 elseif _0x38a == 3014 then if 1 > 2 then local _0x339=nil end;_0x38a=3019 elseif _0x38a == 708 then function _0x47.hookChat() pcall(function() _0x47.prevIncoming=_0x2.OnIncomingMessage;_0x47.incomingFn=function(_0x3c) local _0x6d;if _0x47.prevIncoming then local _0x52,_0x58=pcall(_0x47.prevIncoming,_0x3c);if _0x52 and typeof(_0x58) == __0x38bd(443) then _0x6d=_0x58 end end;if not (_0x12.GroupTags and _0x47.inKeystone and _0x47.ownerId) then return _0x6d end;local _0x6e=_0x3c.TextSource;if _0x6e and _0x6e.UserId == _0x47.ownerId then _0x6d=_0x6d or Instance.new(__0x38bd(444));local _0x6f=_0x6d.PrefixText;if _0x6f == "" then _0x6f=_0x3c.PrefixText end;local _0x70,_0x3a=_0x6f:gsub(__0x38bd(445),function() return _0x47.BADGE .. __0x38bd(446) end);if _0x3a == 1 - 1 then _0x70=_0x6f .. __0x38bd(447) .. _0x47.BADGE end;_0x6d.PrefixText=_0x47.chatTag(_0x47.phase()) .. __0x38bd(448) .. _0x70 end;return _0x6d end;_0x2.OnIncomingMessage=_0x47.incomingFn end) end;_0x38a=719 elseif _0x38a == 1226 then _0xda=function(_0x85) local _0x24f,_0xc7,_0xd1,_0x250;local _0x365=1;while true do if _0x365 == 1 then _0x24f=(30 + 0) * 1;_0x365=11 elseif _0x365 == 15 then if _0xc7 or _0xd1 then _0xc6(_0xc7,_0xd1,__0x38bd(449)) end;_0x365=23 elseif _0x365 == 11 then _0xc7,_0xd1=_0xca(_0x85);_0x365=15 elseif _0x365 == 23 then _0x250=(42 + 0) * 1;_0x365=45 else break end end end;_0x38a=1233 elseif _0x38a == 1730 then _0x11d={};_0x38a=1741 elseif _0x38a == 809 then task.spawn(function() local _0x52,_0x93=pcall(function() return game:GetService(__0x38bd(450)):GetProductInfo(game.PlaceId).Name end);local _0x3a=tostring(_0x52 and _0x93 or game.Name or ""):lower();_0x47.inKeystone=_0x3a:find(__0x38bd(451),2 - 1,true) ~= nil;if _0x47.inKeystone then _0x47.hookChat();_0x47.loadInfo();_0x47.showPrompt();_0x47.refresh() end end);_0x38a=816 elseif _0x38a == 1030 then _0xbc=function() local _0x238,_0xbd;local _0x35f=4;while true do if _0x35f == 32 then return math.clamp(_0xbd + 0.1,0.08,0.5) elseif _0x35f == 8 then _0x238=math.random() * 0;_0x35f=18 elseif _0x35f == 18 then _0xbd=0.1;_0x35f=24 elseif _0x35f == 24 then pcall(function() _0xbd=_0xb:GetNetworkPing() end);_0x35f=32 elseif _0x35f == 4 then if _0x12.LeadMs > 1 - 1 then return _0x12.LeadMs / (111 * 9 + 1) end;_0x35f=8 else break end end end;_0x38a=1040 elseif _0x38a == 2917 then do local _0x336=133 end;_0x38a=2923 elseif _0x38a == 2858 then _0x333=(59 + 0) * 1;_0x38a=2868 elseif _0x38a == 9 then _0x0=game:GetService(__0x38bd(452));_0x38a=18 elseif _0x38a == 890 then if 1 > 2 then local _0x2f3=nil end;_0x38a=901 elseif _0x38a == 1061 then _0xc5=function() local _0x23e;local _0x361=5;while true do if _0x361 == 17 then for _0x41=2 - 1,_0x12.TPBurst do _0xc1() end;_0x361=25 elseif _0x361 == 9 then _0x23e=(98 + 0) * 1;_0x361=17 elseif _0x361 == 25 then if false then local _0x23f=nil end;_0x361=47 elseif _0x361 == 5 then if not _0x19.lockTarget then return end;_0x361=9 else break end end end;_0x38a=1068 elseif _0x38a == 2649 then _0x170(__0x38bd(453),__0x38bd(454));_0x38a=2655 elseif _0x38a == 292 then _0x2df=(1 + 0) * 1;_0x38a=295 elseif _0x38a == 1653 then _0x30a=math.random() * 0;_0x38a=1664 elseif _0x38a == 1391 then task.spawn(function() if not _0xb.Character then _0xb.CharacterAdded:Wait() end;_0xb.Character:WaitForChild(__0x38bd(455),1 * 9 + 1);task.wait(0.5);if _0x19.alive and _0x12.AutoStart and not _0x19.userStopped then _0xff() end;if _0x19.alive and _0x12.HeadlessOnLoad then task.wait(2 - 1);_0xa1(__0x38bd(456),true) end end);_0x38a=1395 elseif _0x38a == 2938 then _0x183,_0x184,_0x185=nil,nil,nil;_0x38a=2944 elseif _0x38a == 1836 then _0x139=function(_0x60,_0x13a) local _0x69;local _0x379=4;while true do if _0x379 == 10 then if false then local _0x2ab=nil end;_0x379=17 elseif _0x379 == 4 then _0x69=_0x60.voiceToken;_0x379=10 elseif _0x379 == 24 then task.spawn(function() local _0x13b=1 - 1;while _0x19.alive and _0x69 == _0x60.voiceToken and _0x13b < 11 + 106 - 27 do local _0x13c=_0x13a:FindFirstChildWhichIsA(__0x38bd(457),true);if _0x13c then local _0x13d,_0x87;pcall(function() _0x13d=Instance.new(__0x38bd(458));_0x13d.Name=__0x38bd(459);pcall(function() _0x13d.SpectrumEnabled=false end);_0x13d.Parent=_0x9;_0x87=Instance.new(__0x38bd(460));_0x87.SourceInstance=_0x13c;_0x87.TargetInstance=_0x13d;_0x87.Parent=_0x9 end);if _0x13d and _0x87 then if _0x69 == _0x60.voiceToken then _0x60.analyzer,_0x60.wire=_0x13d,_0x87 else pcall(function() _0x13d:Destroy() end);pcall(function() _0x87:Destroy() end) end;return end end;_0x13b=_0x13b + (2 - 1);task.wait(2 - 1) end end);_0x379=47 elseif _0x379 == 17 then if not _0x13a then return end;_0x379=24 else break end end end;_0x38a=1842 elseif _0x38a == 1233 then if _0x2.ChatVersion == Enum.ChatVersion.TextChatService then _0x1b(_0x2.MessageReceived:Connect(function(_0xdb) local _0x6e=_0xdb.TextSource;if _0x6e and _0x6e.UserId == _0xb.UserId then _0x28(_0xdb.Text) elseif _0x6e then local _0x50=_0x19.lockTarget;if _0x50 and _0x6e.UserId == _0x50.UserId then _0x27(__0x38bd(461),_0xdb.Text) end else _0xda(_0xdb.Text) end end)) else _0x1b(_0xb.Chatted:Connect(function(_0x36) _0x28(_0x36) end));local _0xa6=_0x8:FindFirstChild(__0x38bd(462));local _0xdc=_0xa6 and _0xa6:FindFirstChild(__0x38bd(463));if false then local _0x251=nil end;if _0xdc then _0x1b(_0xdc.OnClientEvent:Connect(function(_0x15) local _0xdd=_0x15 and _0x15.FromSpeaker;if not (_0x15 and _0x15.Message) then return end;if _0xdd == _0xb.Name then return end;if _0xdd and _0xdd ~= "" and _0x0:FindFirstChild(tostring(_0xdd)) then local _0x50=_0x19.lockTarget;if _0x50 and _0x50.Name == _0xdd then _0x27(__0x38bd(464),_0x15.Message) end else _0xda(_0x15.Message) end end)) end end;_0x38a=1244 elseif _0x38a == 1639 then _0x116=function(_0x117) task.spawn(function() for _0x4c=2 - 1,_0x117 do if not _0x19.alive then return end;_0x10e();if _0x4c % (1 + 2) == 1 - 1 then task.wait(2.2 / (_0x117 / (3 + 0))) end end end);local _0x29e=(88 + 0) * 1 end;_0x38a=1646 elseif _0x38a == 472 then _0x2e7=math.random() * 0;_0x38a=480 elseif _0x38a == 1720 then _0x11c=_0x101(__0x38bd(465),{Name=__0x38bd(466),Size=UDim2.new(2 - 1,1 - 1,2 - 1,1 - 1),BackgroundTransparency=2 - 1,Visible=_0x12.Scene},_0x105);_0x38a=1726 elseif _0x38a == 2588 then _0x101(__0x38bd(467),{Size=UDim2.new(0.4,1 - 1,2 - 1,1 - 1),Position=UDim2.new(1 - 1,49 + 13 - 50,1 - 1,1 - 1),BackgroundTransparency=2 - 1,Text=__0x38bd(468),TextColor3=_0x100.text,Font=Enum.Font.Gotham,TextSize=3 * 4 + 0,TextXAlignment=Enum.TextXAlignment.Left},_0x17d);_0x38a=2592 elseif _0x38a == 1157 then _0xc9=function(_0x48) return tostring(_0x48):gsub(__0x38bd(469),"") end;_0x38a=1167 elseif _0x38a == 1628 then _0x10e=function() local _0x298,_0x10f,_0x110,_0x111,_0x112,_0x29a,_0x113,_0x29b,_0x114,_0x115;local _0x373=1;while true do if _0x373 == 113 then do local _0x29d=693 end;_0x373=122 elseif _0x373 == 1 then do local _0x297=439 end;_0x373=9 elseif _0x373 == 79 then _0x29b=math.random() * 0;_0x373=85 elseif _0x373 == 68 then _0x29a=(61 + 0) * 1;_0x373=73 elseif _0x373 == 122 then _0x115:Play();_0x373=141 elseif _0x373 == 9 then if _0x10d > 159 + 61 then return end;_0x373=15 elseif _0x373 == 40 then if false then local _0x299=nil end;_0x373=43 elseif _0x373 == 94 then _0x115=_0x6:Create(_0x112,TweenInfo.new(_0x113,Enum.EasingStyle.Quad,Enum.EasingDirection.In),{Position=UDim2.new(_0x114,1 - 1,2 - 1,_0x10f + (4 * 5 + 0)),Rotation=_0x111 + _0xc:NextInteger(-(36 * 6 + 4),73 * 3 + 1)});_0x373=102 elseif _0x373 == 85 then _0x114=math.clamp(_0x110 + _0xc:NextNumber(-0.08,0.08),1 - 1,2 - 1);_0x373=94 elseif _0x373 == 58 then _0x112=_0x101(__0x38bd(470),{Size=UDim2.new(1 - 1,_0x10f * 1.6,1 - 1,_0x10f),AnchorPoint=Vector2.new(0.5,2 - 1),Position=UDim2.new(_0x110,1 - 1,1 - 1,-(5 + 23 - 18)),BackgroundTransparency=2 - 1,Text=_0x29(_0x10b),TextColor3=_0x29(_0x10c),TextSize=_0x10f,Font=Enum.Font.GothamBlack,Rotation=_0x111,ZIndex=3 + 2},_0x108);_0x373=68 elseif _0x373 == 102 then if 1 > 2 then local _0x29c=nil end;_0x373=108 elseif _0x373 == 108 then _0x115.Completed:Connect(function() _0x10d=_0x10d - (2 - 1);_0x112:Destroy() end);_0x373=113 elseif _0x373 == 26 then _0x10d=_0x10d + (2 - 1);_0x373=32 elseif _0x373 == 32 then _0x10f=_0xc:NextInteger(11 * 2 + 0,26 + 46 - 26);_0x373=40 elseif _0x373 == 43 then _0x110=_0xc:NextNumber(1 - 1,2 - 1);_0x373=52 elseif _0x373 == 73 then _0x113=_0xc:NextNumber(2.2,4.2);_0x373=79 elseif _0x373 == 52 then _0x111=_0xc:NextInteger(-(13 * 3 + 1),1 + 39);_0x373=58 elseif _0x373 == 15 then _0x298=math.random() * 0;_0x373=26 else break end end end;_0x38a=1636 elseif _0x38a == 536 then _0x3b=function(_0x3c) local _0x197;local _0x340=4;while true do if _0x340 == 47 then return _0x3c elseif _0x340 == 4 then if _0xc:NextNumber() < 0.28 then if false then local _0x194=nil end;_0x3c=_0x3c:gsub(__0x38bd(471),"");local _0x195=(69 + 0) * 1 end;_0x340=8 elseif _0x340 == 17 then if _0xc:NextNumber() < 0.18 then _0x3c=_0x3c:gsub(__0x38bd(472),__0x38bd(473)) end;_0x340=22 elseif _0x340 == 22 then if _0xc:NextNumber() < 0.15 then _0x3c=_0x3c:gsub(__0x38bd(474),__0x38bd(475)) end;_0x340=29 elseif _0x340 == 8 then _0x197=(39 + 0) * 1;_0x340=17 elseif _0x340 == 36 then if _0xc:NextNumber() < 0.20 then _0x3c=_0x3c:sub(2 - 1,2 - 1):upper() .. _0x3c:sub(2 + 0) end;_0x340=47 elseif _0x340 == 29 then if _0xc:NextNumber() < 0.10 then if false then local _0x196=nil end;_0x3c=_0x3c:gsub(__0x38bd(476),__0x38bd(477)) end;_0x340=36 else break end end end;_0x38a=540 elseif _0x38a == 320 then _0x2e0=(17 + 0) * 1;_0x38a=323 elseif _0x38a == 122 then _0x2d9=(85 + 0) * 1;_0x38a=127 elseif _0x38a == 1317 then _0xea=function() local _0xeb,_0x268,_0xec,_0xed;local _0x36b=4;while true do if _0x36b == 82 then _0x3:Teleport(_0xeb,_0xb);_0x36b=86 elseif _0x36b == 15 then _0xeb=game.PlaceId;_0x36b=22 elseif _0x36b == 38 then _0xec[game.JobId]=os.time();_0x36b=47 elseif _0x36b == 4 then if _0x19.hopping then return end;_0x36b=9 elseif _0x36b == 51 then _0x1e();_0x36b=60 elseif _0x36b == 86 then task.delay(3 * 6 + 2,function() _0x19.hopping=false end);_0x36b=92 elseif _0x36b == 74 then for _0x41=2 - 1,2 + 10 - 6 do local _0xe1=__0x38bd(478):format(_0xeb,_0xed ~= "" and __0x38bd(479) .. _0xed or "");local _0xee=_0xe0(_0xe1);if _0xee then local _0x52,_0x15=pcall(function() return _0x4:JSONDecode(_0xee) end);if _0x52 and _0x15 and _0x15.data then if 1 > 2 then local _0x263=nil end;local _0xef={};for _0x41,_0x48 in ipairs(_0x15.data) do if _0x48.id ~= game.JobId and not _0xec[_0x48.id] and _0x48.playing and _0x48.maxPlayers and _0x48.playing >= _0x12.MinPlayers and _0x48.playing < _0x48.maxPlayers - (2 - 1) then table.insert(_0xef,_0x48);local _0x261=(72 + 0) * 1 end end;local _0x264=math.random() * 0;if #_0xef > 1 - 1 then local _0xf0=_0xef[_0xc:NextInteger(2 - 1,math.min(#_0xef,39 + 7 - 31))];do local _0x262=292 end;_0x3:TeleportToPlaceInstance(_0xeb,_0xf0.id,_0xb);task.delay(15 + 17 - 12,function() _0x19.hopping=false end);return true end;do local _0x265=956 end;_0xed=_0x15.nextPageCursor or "";do local _0x266=772 end;if _0xed == "" then break end end end;task.wait(1.5);local _0x267=(20 + 0) * 1 end;_0x36b=82 elseif _0x36b == 9 then _0x19.hopping=true;_0x36b=15 elseif _0x36b == 92 then return false elseif _0x36b == 22 then _0x268=math.random() * 0;_0x36b=33 elseif _0x36b == 60 then _0x23(__0x38bd(480));_0x36b=65 elseif _0x36b == 47 then _0xe7(_0xec);_0x36b=51 elseif _0x36b == 65 then _0xed="";_0x36b=74 elseif _0x36b == 33 then _0xec=_0xe5();_0x36b=38 else break end end end;_0x38a=1328 elseif _0x38a == 2466 then _0x16d=_0x101(__0x38bd(481),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,1 - 1),AutomaticSize=Enum.AutomaticSize.Y,BackgroundColor3=_0x100.card,BorderSizePixel=1 - 1,LayoutOrder=_0x158()},_0xee);_0x38a=2472 elseif _0x38a == 2062 then _0x101(__0x38bd(482),{Size=UDim2.new(2 - 1,-(116 + 6 - 12),2 - 1,1 - 1),Position=UDim2.new(1 - 1,7 + 23,1 - 1,1 - 1),BackgroundTransparency=2 - 1,Text=__0x38bd(483),TextColor3=_0x100.text,Font=Enum.Font.GothamBold,TextSize=3 * 5 + 0,TextXAlignment=Enum.TextXAlignment.Left},_0x153);_0x38a=2068 elseif _0x38a == 435 then _0x2e5=math.random() * 0;_0x38a=443 elseif _0x38a == 1699 then _0x11a=function(_0x85) local _0x11b;local _0x374=2;while true do if _0x374 == 16 then _0x118.Text=_0x85;_0x374=26 elseif _0x374 == 38 then task.delay(4.5,function() if _0x119 == _0x11b then _0x6:Create(_0x118,TweenInfo.new(0.3),{Position=UDim2.new(0.5,1 - 1,1 - 1,-(106 + 19 - 35))}):Play() end end);_0x374=60 elseif _0x374 == 11 then _0x11b=_0x119;_0x374=16 elseif _0x374 == 31 then _0x6:Create(_0x118,TweenInfo.new(0.35,Enum.EasingStyle.Back,Enum.EasingDirection.Out),{Position=UDim2.new(0.5,1 - 1,1 - 1,16 + 2)}):Play();_0x374=38 elseif _0x374 == 2 then _0x119=_0x119 + (2 - 1);_0x374=11 elseif _0x374 == 26 then _0x118.Position=UDim2.new(0.5,1 - 1,1 - 1,-(16 + 74));_0x374=31 else break end end end;_0x38a=1704 elseif _0x38a == 2930 then _0x155.MouseButton1Click:Connect(function() _0x182=not _0x182;_0xee.Visible=not _0x182;_0x6:Create(_0x14f,TweenInfo.new(0.2),{Size=UDim2.new(1 - 1,241 + 69,1 - 1,_0x182 and 7 * 6 + 2 or _0x14e)}):Play() end);_0x38a=2938 elseif _0x38a == 2250 then _0x162=_0x15f(__0x38bd(484),2 + 0);_0x38a=2258 elseif _0x38a == 554 then _0x3f=function(_0x2a,_0x40,_0x39,_0x3e) local _0x342=4;while true do if _0x342 == 17 then return _0x3d(_0x29(_0x2a),_0x39,_0x3e) elseif _0x342 == 4 then for _0x41=2 - 1,1 * 10 + 0 do do local _0x19b=968 end;local _0x3c=_0x3d(_0x29(_0x2a),_0x39,_0x3e);if _0x40 then _0x3c=_0x3b(_0x3c);if false then local _0x199=nil end end;if not _0x37(_0x3c) then _0x35(_0x3c);local _0x19a=math.random() * 0;return _0x3c end end;_0x342=11 elseif _0x342 == 11 then if 1 > 2 then local _0x19c=nil end;_0x342=17 else break end end end;_0x38a=561 elseif _0x38a == 341 then _0x22=function()  end;_0x38a=346 elseif _0x38a == 149 then _0xe=__0x38bd(485);_0x38a=159 elseif _0x38a == 1587 then task.spawn(function() pcall(function() local _0x48=Instance.new(__0x38bd(486));_0x48.SoundId=_0x109;game:GetService(__0x38bd(487)):PreloadAsync({s});_0x48:Destroy() end) end);_0x38a=1591 elseif _0x38a == 677 then function _0x47.build(_0x39,_0x15) local _0x5d,_0x5e,_0x5f,_0x1bb,_0x1bd,_0x60,_0x1bf,_0x61,_0x62,_0x1c2,_0x63,_0x1c5,_0x64,_0x1c6,_0x65,_0x66,_0x1c9,_0x67,_0x68,_0x1cc;local _0x34c=1;while true do if _0x34c == 276 then _0x63.AnchorPoint=Vector2.new(1 - 1,0.5);_0x34c=283 elseif _0x34c == 638 then return _0x5f elseif _0x34c == 26 then _0x1bb=math.random() * 0;_0x34c=31 elseif _0x34c == 495 then _0x66.Parent=_0x62;_0x34c=502 elseif _0x34c == 603 then _0x1cc=(94 + 0) * 1;_0x34c=610 elseif _0x34c == 152 then _0x60.Parent=_0x5f;_0x34c=156 elseif _0x34c == 571 then _0x67.TextColor3=_0x5d and Color3.new(2 - 1,2 - 1,2 - 1) or _0x5e;_0x34c=576 elseif _0x34c == 135 then _0x60.GroupTransparency=2 - 1;_0x34c=143 elseif _0x34c == 220 then _0x62.Size=UDim2.fromScale(0.984,0.94);_0x34c=229 elseif _0x34c == 591 then _0x67.Parent=_0x66;_0x34c=598 elseif _0x34c == 379 then _0x64.Text=_0x47.esc(_0x39.DisplayName) .. (_0x5d and __0x38bd(488) .. _0x47.BADGE or "");_0x34c=390 elseif _0x34c == 313 then _0x63.ScaleType=Enum.ScaleType.Crop;_0x34c=317 elseif _0x34c == 283 then _0x63.Position=UDim2.fromScale(0.03,0.5);_0x34c=288 elseif _0x34c == 554 then if 1 > 2 then local _0x1cb=nil end;_0x34c=561 elseif _0x34c == 404 then _0x64.TextScaled=true;_0x34c=411 elseif _0x34c == 509 then _0x1c9=math.random() * 0;_0x34c=513 elseif _0x34c == 533 then _0x67.Position=UDim2.fromScale(0.5,0.5);_0x34c=542 elseif _0x34c == 477 then _0x66.BorderSizePixel=1 - 1;_0x34c=488 elseif _0x34c == 173 then _0x61=Instance.new(__0x38bd(489),_0x60);_0x34c=176 elseif _0x34c == 355 then _0x64.Position=UDim2.fromScale(0.27,0.09);_0x34c=360 elseif _0x34c == 207 then _0x1c2=math.random() * 0;_0x34c=214 elseif _0x34c == 625 then _0x6:Create(_0x60,TweenInfo.new(0.55,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),{GroupTransparency=1 - 1}):Play();_0x34c=631 elseif _0x34c == 390 then _0x64.TextColor3=Color3.fromRGB(231 + 47 - 33,130 + 117,13 + 242);_0x34c=395 elseif _0x34c == 488 then do local _0x1c8=382 end;_0x34c=495 elseif _0x34c == 323 then _0x63.Image=_0x47.info and _0x47.info.EmblemUrl or "";_0x34c=333 elseif _0x34c == 474 then _0x66.BackgroundTransparency=0.8;_0x34c=477 elseif _0x34c == 317 then _0x1c5=math.random() * 0;_0x34c=323 elseif _0x34c == 110 then if 1 > 2 then local _0x1be=nil end;_0x34c=113 elseif _0x34c == 366 then _0x64.BackgroundTransparency=2 - 1;_0x34c=374 elseif _0x34c == 176 then _0x61.Rotation=19 + 1;_0x34c=183 elseif _0x34c == 347 then _0x64=Instance.new(__0x38bd(490));_0x34c=355 elseif _0x34c == 523 then if false then local _0x1ca=nil end;_0x34c=529 elseif _0x34c == 163 then if 1 > 2 then local _0x1c0=nil end;_0x34c=173 elseif _0x34c == 82 then _0x5f.MaxDistance=31 * 8 + 2;_0x34c=85 elseif _0x34c == 183 then _0x61.Color=_0x47.seq(1 - 1,_0x5d);_0x34c=193 elseif _0x34c == 610 then if _0x5d then _0x68=Instance.new(__0x38bd(491),_0x67);do local _0x1ba=359 end;_0x68.Color=_0x47.seq(0.15,true) end;_0x34c=620 elseif _0x34c == 229 then _0x62.BackgroundColor3=Color3.fromRGB(2 * 7 + 0,38 + 7 - 29,2 * 9 + 6);_0x34c=236 elseif _0x34c == 502 then Instance.new(__0x38bd(492),_0x66).CornerRadius=UDim.new(0.5,1 - 1);_0x34c=509 elseif _0x34c == 542 then _0x67.Size=UDim2.fromScale(0.86,0.66);_0x34c=548 elseif _0x34c == 305 then _0x63.BorderSizePixel=1 - 1;_0x34c=313 elseif _0x34c == 236 then _0x62.BorderSizePixel=1 - 1;_0x34c=242 elseif _0x34c == 288 then _0x63.Size=UDim2.fromScale(0.2,0.78);_0x34c=295 elseif _0x34c == 443 then _0x66=Instance.new(__0x38bd(493));_0x34c=453 elseif _0x34c == 422 then _0x64.Parent=_0x62;_0x34c=432 elseif _0x34c == 463 then _0x66.BackgroundColor3=_0x5e;_0x34c=474 elseif _0x34c == 60 then _0x5f.StudsOffset=Vector3.new(0.7,1 - 1,1 - 1);_0x34c=67 elseif _0x34c == 85 then _0x5f.LightInfluence=1 - 1;_0x34c=93 elseif _0x34c == 71 then _0x1bd=(11 + 0) * 1;_0x34c=82 elseif _0x34c == 456 then _0x66.Size=UDim2.fromScale(_0x65,0.31);_0x34c=463 elseif _0x34c == 143 then _0x1bf=(58 + 0) * 1;_0x34c=152 elseif _0x34c == 360 then _0x64.Size=UDim2.fromScale(0.7,0.4);_0x34c=366 elseif _0x34c == 583 then _0x67.TextScaled=true;_0x34c=591 elseif _0x34c == 333 then _0x63.Parent=_0x62;_0x34c=340 elseif _0x34c == 31 then _0x5f.Name=__0x38bd(494) .. _0x39.Name;_0x34c=40 elseif _0x34c == 214 then _0x62.Position=UDim2.fromScale(0.008,0.03);_0x34c=220 elseif _0x34c == 268 then _0x63=Instance.new(__0x38bd(495));_0x34c=276 elseif _0x34c == 93 then _0x5f.ResetOnSpawn=false;_0x34c=101 elseif _0x34c == 437 then if false then local _0x1c7=nil end;_0x34c=443 elseif _0x34c == 242 then _0x62.Parent=_0x60;_0x34c=246 elseif _0x34c == 513 then _0x67=Instance.new(__0x38bd(496));_0x34c=523 elseif _0x34c == 453 then _0x66.Position=UDim2.fromScale(0.27,0.57);_0x34c=456 elseif _0x34c == 374 then _0x64.RichText=true;_0x34c=379 elseif _0x34c == 156 then Instance.new(__0x38bd(497),_0x60).CornerRadius=UDim.new(0.24,1 - 1);_0x34c=163 elseif _0x34c == 123 then _0x60.BackgroundColor3=Color3.new(2 - 1,2 - 1,2 - 1);_0x34c=130 elseif _0x34c == 631 then _0x47.anim[_0x39]={bb=_0x5f,border=_0x61,text=_0x68,owner=_0x5d,seed=math.random() * 6.28,birth=os.clock()};_0x34c=638 elseif _0x34c == 8 then _0x5e=_0x5d and Color3.fromRGB(189 + 66,157 + 43,50 + 61 - 41) or Color3.fromRGB(78 + 83 - 41,23 * 6 + 2,51 * 5 + 0);_0x34c=15 elseif _0x34c == 15 then _0x5f=Instance.new(__0x38bd(498));_0x34c=26 elseif _0x34c == 1 then _0x5d=_0x15.owner;_0x34c=8 elseif _0x34c == 340 then Instance.new(__0x38bd(499),_0x63).CornerRadius=UDim.new(0.2,1 - 1);_0x34c=347 elseif _0x34c == 417 then _0x64.TextXAlignment=Enum.TextXAlignment.Left;_0x34c=422 elseif _0x34c == 529 then _0x67.AnchorPoint=Vector2.new(0.5,0.5);_0x34c=533 elseif _0x34c == 40 then _0x5f.Size=UDim2.fromScale(5.6,1.5);_0x34c=43 elseif _0x34c == 598 then _0x68=nil;_0x34c=603 elseif _0x34c == 101 then _0x60=Instance.new(__0x38bd(500));_0x34c=110 elseif _0x34c == 620 then _0x5f.Parent=_0x47.folder;_0x34c=625 elseif _0x34c == 576 then _0x67.Font=Enum.Font.GothamBold;_0x34c=583 elseif _0x34c == 257 then Instance.new(__0x38bd(501),_0x62).CornerRadius=UDim.new(0.22,1 - 1);_0x34c=263 elseif _0x34c == 130 then _0x60.BorderSizePixel=1 - 1;_0x34c=135 elseif _0x34c == 246 then if 1 > 2 then local _0x1c3=nil end;_0x34c=257 elseif _0x34c == 43 then do local _0x1bc=907 end;_0x34c=54 elseif _0x34c == 561 then _0x67.Text=_0x5d and __0x38bd(502) or _0x15.role;_0x34c=571 elseif _0x34c == 395 then _0x64.Font=Enum.Font.GothamBold;_0x34c=404 elseif _0x34c == 295 then _0x63.BackgroundColor3=Color3.fromRGB(51 + 19 - 40,16 * 2 + 1,70 + 1 - 25);_0x34c=305 elseif _0x34c == 199 then _0x62=Instance.new(__0x38bd(503));_0x34c=207 elseif _0x34c == 263 then if false then local _0x1c4=nil end;_0x34c=268 elseif _0x34c == 67 then _0x5f.AlwaysOnTop=true;_0x34c=71 elseif _0x34c == 113 then _0x60.Size=UDim2.fromScale(2 - 1,2 - 1);_0x34c=123 elseif _0x34c == 432 then _0x65=_0x5d and 0.52 or math.clamp(0.14 + #_0x15.role * 0.036,0.24,0.7);_0x34c=437 elseif _0x34c == 411 then _0x1c6=(41 + 0) * 1;_0x34c=417 elseif _0x34c == 193 then do local _0x1c1=131 end;_0x34c=199 elseif _0x34c == 548 then _0x67.BackgroundTransparency=2 - 1;_0x34c=554 elseif _0x34c == 54 then _0x5f.SizeOffset=Vector2.new(0.56,1 - 1);_0x34c=60 else break end end end;_0x38a=684 elseif _0x38a == 1026 then _0xbb=0.2;_0x38a=1030 elseif _0x38a == 2418 then _0x104(_0x16b,59 + 1 - 50);_0x38a=2426 elseif _0x38a == 1265 then _0xe0=function(_0xe1) local _0x52,_0xe2,_0xe3;local _0x367=1;while true do if _0x367 == 8 then if _0x52 and _0xe2 then return _0xe2 end;_0x367=19 elseif _0x367 == 1 then _0x52,_0xe2=pcall(function() return game:HttpGet(_0xe1) end);_0x367=8 elseif _0x367 == 22 then _0xe3=request or http_request or syn and syn.request;_0x367=31 elseif _0x367 == 31 then if _0xe3 then local _0x254=math.random() * 0;local _0xe4,_0x58=pcall(function() return _0xe3({Url=_0xe1,Method=__0x38bd(504)}) end);if _0xe4 and _0x58 then return _0x58.Body end end;_0x367=54 elseif _0x367 == 19 then if 1 > 2 then local _0x255=nil end;_0x367=22 else break end end end;_0x38a=1269 elseif _0x38a == 935 then _0xaf=function() local _0x234;local _0x35c=5;while true do if _0x35c == 16 then _0x234=math.random() * 0;_0x35c=38 elseif _0x35c == 8 then pcall(function() _0xad.Volume=_0x12.MusicVolume;if _0x12.Music then if not _0xad.IsPlaying then _0xad:Play() end else _0xad:Pause() end end);_0x35c=16 elseif _0x35c == 5 then if not _0xad then return end;_0x35c=8 else break end end end;_0x38a=942 elseif _0x38a == 1486 then _0x107=_0x101(__0x38bd(505),{Name=__0x38bd(506),ResetOnSpawn=false,DisplayOrder=1 * 2 + 0,ZIndexBehavior=Enum.ZIndexBehavior.Sibling});_0x38a=1495 elseif _0x38a == 2132 then _0x157=1 - 1;_0x38a=2137 elseif _0x38a == 2875 then if 1 > 2 then local _0x334=nil end;_0x38a=2881 elseif _0x38a == 2545 then _0x170=function(_0x85,_0xb6,_0x171) local _0x172,_0x66,_0x173;local _0x383=4;while true do if _0x383 == 44 then _0x173=_0x101(__0x38bd(507),{Size=UDim2.new(1 - 1,12 + 4,1 - 1,2 * 8 + 0),Position=_0x12[_0xb6] and UDim2.new(2 - 1,-(17 + 13 - 12),0.5,-(5 + 3)) or UDim2.new(1 - 1,2 + 0,0.5,-(1 * 8 + 0)),BackgroundColor3=Color3.new(2 - 1,2 - 1,2 - 1),BorderSizePixel=1 - 1},_0x66);_0x383=53 elseif _0x383 == 11 then if false then local _0x2bd=nil end;_0x383=15 elseif _0x383 == 26 then _0x101(__0x38bd(508),{Size=UDim2.new(2 - 1,-(10 * 7 + 0),2 - 1,1 - 1),Position=UDim2.new(1 - 1,6 * 2 + 0,1 - 1,1 - 1),BackgroundTransparency=2 - 1,Text=_0x85,TextColor3=_0x100.text,Font=Enum.Font.Gotham,TextSize=14 + 32 - 34,TextXAlignment=Enum.TextXAlignment.Left},_0x172);_0x383=29 elseif _0x383 == 15 then _0x104(_0x172,1 * 6 + 4);_0x383=26 elseif _0x383 == 39 then _0x104(_0x66,1 + 30 - 21);_0x383=44 elseif _0x383 == 29 then _0x66=_0x101(__0x38bd(509),{Size=UDim2.new(1 - 1,10 * 4 + 0,1 - 1,28 + 8 - 16),Position=UDim2.new(2 - 1,-(16 + 64 - 28),0.5,-(2 * 5 + 0)),BackgroundColor3=_0x12[_0xb6] and _0x100.accent or _0x100.card2,Text="",AutoButtonColor=false},_0x172);_0x383=39 elseif _0x383 == 4 then _0x172=_0x101(__0x38bd(510),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,2 + 36),BackgroundColor3=_0x100.card,BorderSizePixel=1 - 1,LayoutOrder=_0x158()},_0xee);_0x383=11 elseif _0x383 == 53 then _0x104(_0x173,2 * 4 + 0);_0x383=60 elseif _0x383 == 60 then _0x66.MouseButton1Click:Connect(function() _0x12[_0xb6]=not _0x12[_0xb6];local _0x174=_0x12[_0xb6];_0x6:Create(_0x66,TweenInfo.new(0.15),{BackgroundColor3=_0x174 and _0x100.accent or _0x100.card2}):Play();_0x6:Create(_0x173,TweenInfo.new(0.15),{Position=_0x174 and UDim2.new(2 - 1,-(14 + 16 - 12),0.5,-(1 * 8 + 0)) or UDim2.new(1 - 1,2 + 5 - 5,0.5,-(4 * 2 + 0))}):Play();_0x18();if _0x171 then _0x171(_0x174) end end);_0x383=75 else break end end end;_0x38a=2552 elseif _0x38a == 2098 then _0x104(_0x156,1 + 5);_0x38a=2103 elseif _0x38a == 605 then function _0x47.gradText(_0x49,_0x4a) local _0x4b,_0x3a;local _0x344=1;while true do if _0x344 == 10 then for _0x4c=2 - 1,_0x3a do local _0x4d=_0x49:sub(_0x4c,_0x4c);if _0x4d == __0x38bd(511) then _0x4b[#_0x4b + (2 - 1)]=__0x38bd(512);if 1 > 2 then local _0x1a4=nil end else if 1 > 2 then local _0x1a5=nil end;local _0x1c=Color3.fromHSV((_0x4a + (_0x4c - (2 - 1)) / math.max(_0x3a,2 - 1) * 0.5) % (2 - 1),0.62,2 - 1);local _0x1a6=math.random() * 0;_0x4b[#_0x4b + (2 - 1)]=__0x38bd(513) .. _0x1c:ToHex() .. __0x38bd(514) .. _0x4d .. __0x38bd(515);local _0x1a7=math.random() * 0 end end;_0x344=19 elseif _0x344 == 19 then return table.concat(_0x4b) elseif _0x344 == 1 then _0x4b,_0x3a={},#_0x49;_0x344=10 else break end end end;_0x38a=611 elseif _0x38a == 2370 then _0x169=_0x101(__0x38bd(516),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,11 + 76 - 45),BackgroundColor3=_0x100.good,Text=__0x38bd(517),TextColor3=Color3.new(2 - 1,2 - 1,2 - 1),Font=Enum.Font.GothamBold,TextSize=7 + 7,LayoutOrder=_0x158()},_0xee);_0x38a=2377 elseif _0x38a == 2305 then if false then local _0x31f=nil end;_0x38a=2312 elseif _0x38a == 506 then _0x35=function(_0x36) local _0x191;local _0x33e=5;while true do if _0x33e == 9 then table.insert(_0x34,_0x36:lower());_0x33e=17 elseif _0x33e == 17 then _0x191=math.random() * 0;_0x33e=25 elseif _0x33e == 25 then if #_0x34 > 8 + 8 then table.remove(_0x34,2 - 1) end;_0x33e=42 elseif _0x33e == 5 then if false then local _0x190=nil end;_0x33e=9 else break end end end;_0x38a=515 elseif _0x38a == 1053 then _0x2f8=(61 + 0) * 1;_0x38a=1061 elseif _0x38a == 2110 then _0x101(__0x38bd(518),{PaddingTop=UDim.new(1 - 1,8 + 2),PaddingBottom=UDim.new(1 - 1,1 * 8 + 2),PaddingLeft=UDim.new(1 - 1,7 + 3),PaddingRight=UDim.new(1 - 1,3 + 21 - 14)},_0xee);_0x38a=2116 elseif _0x38a == 443 then _0x2e={__0x38bd(519),__0x38bd(520),__0x38bd(521),__0x38bd(522),__0x38bd(523),__0x38bd(524),__0x38bd(525),__0x38bd(526),__0x38bd(527),__0x38bd(528),__0x38bd(529),__0x38bd(530),__0x38bd(531)};_0x38a=450 elseif _0x38a == 627 then _0x2ea=(65 + 0) * 1;_0x38a=633 elseif _0x38a == 2565 then do local _0x32b=114 end;_0x38a=2570 elseif _0x38a == 1199 then if false then local _0x2fc=nil end;_0x38a=1206 elseif _0x38a == 1954 then if 1 > 2 then local _0x314=nil end;_0x38a=1962 elseif _0x38a == 1991 then do local _0x125=workspace.CurrentCamera;if _0x125 then _0x1b(_0x125:GetPropertyChangedSignal(__0x38bd(532)):Connect(_0x151)) end end;_0x38a=1999 elseif _0x38a == 499 then _0x34={};_0x38a=506 elseif _0x38a == 2242 then _0x161=_0x15f(__0x38bd(533),2 - 1);_0x38a=2250 elseif _0x38a == 2614 then _0x17f();_0x38a=2621 elseif _0x38a == 684 then function _0x47.attach(_0x39) local _0x1cd,_0x69;local _0x34d=1;while true do if _0x34d == 24 then _0x69=_0x47.ver[_0x39];_0x34d=33 elseif _0x34d == 1 then _0x1cd=(100 + 0) * 1;_0x34d=10 elseif _0x34d == 39 then task.spawn(function() local _0x15=_0x47.playerData(_0x39);if not _0x15 or not _0x19.alive or _0x47.ver[_0x39] ~= _0x69 or not _0x39.Parent or not _0x12.GroupTags then return end;local _0x5f=_0x47.build(_0x39,_0x15);_0x47.tags[_0x39]=_0x5f;local function _0x6a(_0x1c) if not _0x1c then return end;if _0x15.owner then _0x47.applyHumanoid(_0x39,_0x1c) end;task.spawn(function() local _0x6b;for _0x41=2 - 1,65 + 22 - 47 do _0x6b=_0x47.legPart(_0x1c);if _0x6b or not _0x1c.Parent then break end;task.wait(0.25) end;if _0x6b and _0x5f.Parent and _0x47.ver[_0x39] == _0x69 then _0x5f.Adornee=_0x6b end end) end;_0x6a(_0x39.Character);_0x47.conns[_0x39]=_0x39.CharacterAdded:Connect(_0x6a) end);_0x34d=45 elseif _0x34d == 45 then if 1 > 2 then local _0x1ce=nil end;_0x34d=60 elseif _0x34d == 19 then _0x47.ver[_0x39]=(_0x47.ver[_0x39] or 1 - 1) + (2 - 1);_0x34d=24 elseif _0x34d == 10 then _0x47.clearTag(_0x39);_0x34d=19 elseif _0x34d == 33 then if not (_0x12.GroupTags and _0x47.inKeystone and _0x47.info and _0x47.folder) then return end;_0x34d=39 else break end end end;_0x38a=691 elseif _0x38a == 2607 then _0x17f=function() local _0x2c3=(47 + 0) * 1;_0x17e.Text=__0x38bd(534) .. _0x33[_0x12.Mode] or _0x33[2 - 1].name .. __0x38bd(535) end;_0x38a=2614 elseif _0x38a == 1817 then _0x137=ColorSequence.new({ColorSequenceKeypoint.new(1 - 1,Color3.fromRGB(48 + 1 - 9,110 * 2 + 0,57 + 33)),ColorSequenceKeypoint.new(0.5,Color3.fromRGB(132 + 58,156 + 99,102 * 2 + 1)),ColorSequenceKeypoint.new(2 - 1,Color3.fromRGB(29 + 11,22 * 10 + 0,18 * 5 + 0))});_0x38a=1825 elseif _0x38a == 2362 then if false then local _0x321=nil end;_0x38a=2370 elseif _0x38a == 487 then _0x32={__0x38bd(536),__0x38bd(537),__0x38bd(538),__0x38bd(539),__0x38bd(540)};_0x38a=495 elseif _0x38a == 1524 then if getgenv then getgenv().DonationBotGui=_0x107 end;_0x38a=1528 elseif _0x38a == 1173 then _0xd2={__0x38bd(541),__0x38bd(542),__0x38bd(543),__0x38bd(544),__0x38bd(545),__0x38bd(546),__0x38bd(547)};_0x38a=1178 elseif _0x38a == 2283 then _0x101(__0x38bd(548),{PaddingTop=UDim.new(1 - 1,4 + 4),PaddingBottom=UDim.new(1 - 1,1 * 7 + 1),PaddingLeft=UDim.new(1 - 1,20 + 4 - 14),PaddingRight=UDim.new(1 - 1,8 + 7 - 5)},_0x164);_0x38a=2294 elseif _0x38a == 135 then _0xc=Random.new();_0x38a=142 elseif _0x38a == 1970 then _0x150=_0x101(__0x38bd(549),{},_0x14f);_0x38a=1979 elseif _0x38a == 2592 then _0x17e=_0x101(__0x38bd(550),{Size=UDim2.new(0.55,-(20 + 13 - 21),1 - 1,8 * 3 + 2),AnchorPoint=Vector2.new(2 - 1,0.5),Position=UDim2.new(2 - 1,-(1 * 7 + 1),0.5,1 - 1),BackgroundColor3=_0x100.accent,Text="",TextColor3=Color3.new(2 - 1,2 - 1,2 - 1),Font=Enum.Font.GothamBold,TextSize=57 + 4 - 49},_0x17d);_0x38a=2602 elseif _0x38a == 2384 then _0x16a=_0x101(__0x38bd(551),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,18 + 16),BackgroundColor3=_0x100.card2,Text=__0x38bd(552),TextColor3=_0x100.text,Font=Enum.Font.GothamBold,TextSize=8 + 32 - 28,LayoutOrder=_0x158()},_0xee);_0x38a=2390 elseif _0x38a == 579 then _0x47={id=_0x46,name=__0x38bd(553),url=__0x38bd(554) .. _0x46,BADGE=utf8.char(14336 * 4 + 0),ZW=utf8.char(1171 * 7 + 6),inKeystone=false,info=nil,ownerId=nil,tags={},conns={},ver={},anim={},hum={},chatLabels={},boardLabels={},folder=nil,lastText=1 - 1,promptShown=false,asks={__0x38bd(555),__0x38bd(556),__0x38bd(557),__0x38bd(558),__0x38bd(559),__0x38bd(560),__0x38bd(561),__0x38bd(562)}};_0x38a=586 elseif _0x38a == 2706 then _0x170(__0x38bd(563),__0x38bd(564));_0x38a=2710 elseif _0x38a == 1942 then _0x14e=500 + 77 - 17;_0x38a=1951 elseif _0x38a == 3007 then function _0x187:Destroy(_0x188) local _0x2cf,_0x2d0,_0x2d1,_0x2d2;local _0x389=5;while true do if _0x389 == 106 then _0x138(_0x136);_0x389=113 elseif _0x389 == 61 then for _0x41,_0x1c in ipairs(_0x1a) do local _0x2cc=(33 + 0) * 1;pcall(function() _0x1c:Disconnect() end) end;_0x389=65 elseif _0x389 == 46 then _0x2d2=math.random() * 0;_0x389=53 elseif _0x389 == 23 then _0x19.running=false;_0x389=29 elseif _0x389 == 73 then if false then local _0x2d3=nil end;_0x389=82 elseif _0x389 == 12 then if _0x188 and writefile then pcall(writefile,_0xe,__0x38bd(565)) end;_0x389=18 elseif _0x389 == 65 then _0x47.cleanup();_0x389=73 elseif _0x389 == 39 then _0x19.alive=false;_0x389=46 elseif _0x389 == 103 then _0x138(_0x135);_0x389=106 elseif _0x389 == 93 then for _0x41,_0x72 in ipairs(_0x120) do if false then local _0x2cd=nil end;pcall(function() _0x72:Destroy() end) end;_0x389=103 elseif _0x389 == 18 then _0x2d0=(75 + 0) * 1;_0x389=23 elseif _0x389 == 150 then pcall(function() _0x107:Destroy() end);_0x389=168 elseif _0x389 == 145 then pcall(function() _0x108:Destroy() end);_0x389=150 elseif _0x389 == 82 then _0x1e();_0x389=85 elseif _0x389 == 130 then pcall(function() _0x1:Set3dRenderingEnabled(true) end);_0x389=135 elseif _0x389 == 121 then for _0x41,_0x72 in ipairs({ttsInst,ttsOut,ttsWire}) do local _0x2ce=math.random() * 0;pcall(function() _0x72:Destroy() end) end;_0x389=130 elseif _0x389 == 113 then if 1 > 2 then local _0x2d4=nil end;_0x389=121 elseif _0x389 == 5 then _0x2cf=(16 + 0) * 1;_0x389=12 elseif _0x389 == 85 then for _0x41,_0x72 in ipairs({bgMusic}) do pcall(function() _0x72:Destroy() end) end;_0x389=93 elseif _0x389 == 135 then pcall(function() _0x105:Destroy() end);_0x389=145 elseif _0x389 == 29 then _0x2d1=math.random() * 0;_0x389=39 elseif _0x389 == 53 then _0x19.lockTarget=nil;_0x389=61 else break end end end;_0x38a=3014 elseif _0x38a == 1597 then _0x10b={__0x38bd(566),__0x38bd(567),__0x38bd(568),__0x38bd(569),__0x38bd(570)};_0x38a=1604 elseif _0x38a == 1332 then _0x1b(_0x3.TeleportInitFailed:Connect(function() _0x19.hopping=false;if _0x19.running and _0x12.AutoHop then task.wait(40 + 5 - 42);_0xea() end end));_0x38a=1341 elseif _0x38a == 2665 then _0x170(__0x38bd(571),__0x38bd(572));_0x38a=2669 elseif _0x38a == 1669 then _0x101(__0x38bd(573),{MaxSize=Vector2.new(304 + 96,13 + 67)},_0x118);_0x38a=1678 elseif _0x38a == 1473 then if getgenv then getgenv().DonationBotBlack=_0x105;local _0x291=(17 + 0) * 1 end;_0x38a=1482 elseif _0x38a == 2963 then if false then local _0x337=nil end;_0x38a=2973 elseif _0x38a == 404 then _0x29=function(_0x2a) local _0x18f=math.random() * 0;return _0x2a[_0xc:NextInteger(2 - 1,#_0x2a)] end;_0x38a=411 elseif _0x38a == 719 then if 1 > 2 then local _0x2ec=nil end;_0x38a=724 elseif _0x38a == 794 then _0x1b(_0x0.PlayerRemoving:Connect(function(_0x39) _0x47.ver[_0x39]=(_0x47.ver[_0x39] or 1 - 1) + (2 - 1);_0x47.clearTag(_0x39) end));_0x38a=800 elseif _0x38a == 1636 then _0x309=(97 + 0) * 1;_0x38a=1639 elseif _0x38a == 1542 then if getgenv and getgenv().DonationBotFX then pcall(function() getgenv().DonationBotFX:Destroy() end);do local _0x293=335 end end;_0x38a=1550 elseif _0x38a == 2013 then _0x153=_0x101(__0x38bd(574),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,4 * 10 + 4),BackgroundColor3=_0x100.card,BorderSizePixel=1 - 1},_0x14f);_0x38a=2017 elseif _0x38a == 1352 then _0x302=(39 + 0) * 1;_0x38a=1363 elseif _0x38a == 2032 then _0x317=math.random() * 0;_0x38a=2040 elseif _0x38a == 568 then _0x46=1008755030;_0x38a=579 elseif _0x38a == 2320 then _0x165=_0x101(__0x38bd(575),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,18 + 32 - 34),BackgroundTransparency=2 - 1,Text=__0x38bd(576),TextColor3=_0x100.good,Font=Enum.Font.GothamBold,TextSize=1 + 10,TextXAlignment=Enum.TextXAlignment.Left,LayoutOrder=1 + 1},_0x164);_0x38a=2325 elseif _0x38a == 2479 then _0x101(__0x38bd(577),{PaddingTop=UDim.new(1 - 1,7 + 1),PaddingBottom=UDim.new(1 - 1,5 + 3),PaddingLeft=UDim.new(1 - 1,19 + 28 - 37),PaddingRight=UDim.new(1 - 1,6 + 4)},_0x16d);_0x38a=2489 elseif _0x38a == 204 then do local _0x2dc=747 end;_0x38a=212 elseif _0x38a == 844 then _0x99=function(_0x1c) return _0x1c and _0x1c:FindFirstChild(__0x38bd(578)) end;_0x38a=850 elseif _0x38a == 1465 then if not _0x105.Parent then _0x105.Parent=_0xb:WaitForChild(__0x38bd(579)) end;_0x38a=1473 elseif _0x38a == 983 then _0xb5={};_0x38a=991 elseif _0x38a == 2397 then _0x104(_0x16a,5 + 5);_0x38a=2403 elseif _0x38a == 1535 then if _0x12.Disable3D then do local _0x292=218 end;pcall(function() _0x1:Set3dRenderingEnabled(false) end) end;_0x38a=1542 elseif _0x38a == 2144 then _0x159=_0x101(__0x38bd(580),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,10 * 7 + 4),BackgroundColor3=_0x100.card,BorderSizePixel=1 - 1,LayoutOrder=_0x158()},_0xee);_0x38a=2153 elseif _0x38a == 302 then _0x1f();_0x38a=310 elseif _0x38a == 2677 then _0x170(__0x38bd(581),__0x38bd(582),function() _0x47.refresh() end);_0x38a=2685 elseif _0x38a == 2192 then _0x21=function(_0x50) _0x15b.Text=__0x38bd(583) .. _0x50 end;_0x38a=2199 elseif _0x38a == 2602 then _0x104(_0x17e,2 * 3 + 0);_0x38a=2607 elseif _0x38a == 2998 then if false then local _0x338=nil end;_0x38a=3007 elseif _0x38a == 820 then _0x94=function(_0x39) local _0x3c,_0x54,_0x55,_0x95,_0x96;local _0x355=2;while true do if _0x355 == 22 then if _0x54 and _0x55 then if false then local _0x21c=nil end;return _0x3c end;_0x355=31 elseif _0x355 == 58 then return _0x96 elseif _0x355 == 12 then if not (_0x12.GroupAsk and _0x47.inKeystone) then return _0x3c end;_0x355=19 elseif _0x355 == 2 then _0x3c=_0x42(_0x39);_0x355=12 elseif _0x355 == 45 then _0x96=_0x3c .. __0x38bd(584) .. _0x95;_0x355=53 elseif _0x355 == 53 then if #_0x96 > 89 + 111 then _0x95=_0x95:gsub(__0x38bd(585),string.upper);_0x96=_0x3c:sub(2 - 1,22 * 9 + 2 - #_0x95 - (2 - 1)) .. __0x38bd(586) .. _0x95 end;_0x355=58 elseif _0x355 == 19 then _0x54,_0x55=pcall(function() return _0x39:IsInGroup(_0x47.id) end);_0x355=22 elseif _0x355 == 31 then if false then local _0x21d=nil end;_0x355=37 elseif _0x355 == 37 then _0x95=string.format(_0x29(_0x47.asks),_0x47.name);_0x355=45 else break end end end;_0x38a=829 elseif _0x38a == 411 then if 1 > 2 then local _0x2e4=nil end;_0x38a=418 elseif _0x38a == 2635 then _0x170(__0x38bd(587),__0x38bd(588));_0x38a=2642 elseif _0x38a == 2215 then _0x15e=_0x101(__0x38bd(589),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,5 * 10 + 4),BackgroundTransparency=2 - 1,LayoutOrder=_0x158()},_0xee);_0x38a=2221 elseif _0x38a == 2073 then _0x104(_0x155,10 + 22 - 26);_0x38a=2080 elseif _0x38a == 2426 then _0x16b.MouseButton1Click:Connect(function() _0x19.asked,_0x19.donations,_0x19.raised=1 - 1,1 - 1,1 - 1;_0x19.history={};_0x19.totalBase=1 - 1;_0x19.started=os.clock();_0x22();_0x23(__0x38bd(590)) end);_0x38a=2433 elseif _0x38a == 1451 then pcall(function() _0x105.Parent=_0x7 end);_0x38a=1460 elseif _0x38a == 2390 then _0x322=math.random() * 0;_0x38a=2397 elseif _0x38a == 967 then _0xb4=function(_0x85) local _0x35d=1;while true do if _0x35d == 32 then pcall(function() _0xb0.VoiceId=tostring(_0x12.VoiceNum) end);_0x35d=38 elseif _0x35d == 38 then pcall(function() _0xb0.Text=_0x85 end);_0x35d=47 elseif _0x35d == 52 then pcall(function() _0xb0:Play() end);_0x35d=69 elseif _0x35d == 23 then pcall(function() _0xb0:Pause() end);_0x35d=32 elseif _0x35d == 12 then _0x85=tostring(_0x85):gsub(__0x38bd(591),"");_0x35d=16 elseif _0x35d == 47 then pcall(function() _0xb0.TimePosition=1 - 1 end);_0x35d=52 elseif _0x35d == 1 then if not _0x12.TTS or not _0xb0 then return end;_0x35d=12 elseif _0x35d == 16 then if #_0x85 == 1 - 1 then return end;_0x35d=23 else break end end end;_0x38a=974 elseif _0x38a == 611 then function _0x47.chatTag(_0x4a) if false then local _0x1a8=nil end;return _0x47.ZW .. _0x47.gradText(__0x38bd(592),_0x4a) .. _0x47.ZW end;_0x38a=617 elseif _0x38a == 1690 then _0x119=1 - 1;_0x38a=1699 elseif _0x38a == 2068 then _0x155=_0x101(__0x38bd(593),{Size=UDim2.new(1 - 1,5 * 5 + 1,1 - 1,12 + 18 - 4),Position=UDim2.new(2 - 1,-(72 + 26 - 30),0.5,-(1 * 7 + 6)),BackgroundColor3=_0x100.card2,Text=__0x38bd(594),TextColor3=_0x100.text,Font=Enum.Font.GothamBold,TextSize=16 + 0},_0x153);_0x38a=2073 elseif _0x38a == 1726 then _0x30c=(75 + 0) * 1;_0x38a=1730 elseif _0x38a == 458 then _0x2f={__0x38bd(595),__0x38bd(596),__0x38bd(597),__0x38bd(598),__0x38bd(599),__0x38bd(600),__0x38bd(601),__0x38bd(602),__0x38bd(603),__0x38bd(604),__0x38bd(605),__0x38bd(606),__0x38bd(607),__0x38bd(608),__0x38bd(609),__0x38bd(610)};_0x38a=463 elseif _0x38a == 276 then _0x1d=__0x38bd(611);_0x38a=281 elseif _0x38a == 1129 then _0x1b(_0x1.Heartbeat:Connect(function() if not _0x12.AntiSit then return end;local _0x59=_0x9a(_0x98());if not _0x59 then return end;if _0x59.Sit then _0x59.Sit=false end;if _0x59:GetState() == Enum.HumanoidStateType.Seated then _0x59:ChangeState(Enum.HumanoidStateType.GettingUp) end;if _0x59:GetStateEnabled(Enum.HumanoidStateType.Seated) then pcall(function() _0x59:SetStateEnabled(Enum.HumanoidStateType.Seated,false) end) end end));_0x38a=1136 elseif _0x38a == 2221 then _0x101(__0x38bd(612),{FillDirection=Enum.FillDirection.Horizontal,Padding=UDim.new(1 - 1,13 + 34 - 39),SortOrder=Enum.SortOrder.LayoutOrder},_0x15e);_0x38a=2228 elseif _0x38a == 2669 then _0x170(__0x38bd(613),__0x38bd(614));_0x38a=2677 elseif _0x38a == 2522 then if false then local _0x328=nil end;_0x38a=2530 elseif _0x38a == 929 then _0xae=function() pcall(function() _0xad=Instance.new(__0x38bd(615));_0xad.Name=__0x38bd(616);_0xad.SoundId=__0x38bd(617) .. _0x11;_0xad.Looped=true;_0xad.Volume=_0x12.MusicVolume;_0xad.Parent=_0x9;if _0x12.Music then _0xad:Play() end end) end;_0x38a=935 elseif _0x38a == 480 then _0x31={__0x38bd(618),__0x38bd(619),__0x38bd(620),__0x38bd(621),__0x38bd(622),__0x38bd(623),__0x38bd(624),__0x38bd(625),__0x38bd(626),__0x38bd(627),__0x38bd(628),__0x38bd(629),__0x38bd(630),__0x38bd(631),__0x38bd(632)};_0x38a=487 elseif _0x38a == 529 then _0x2e8=math.random() * 0;_0x38a=536 elseif _0x38a == 183 then _0x12={ScriptURL="",FrontDistance=1 + 2,TPBurst=3 * 8 + 6,WaitAfterAsk=3 + 7,PremiumFirst=true,PremiumOnly=false,AutoHop=true,MinPlayers=1 + 50 - 47,FollowUp=false,Noclip=true,AntiSit=true,BlackScreen=true,Disable3D=false,AlertSound=true,AlertVolume=7 + 3,RobuxRain=true,Scene=true,BeepVolume=2 + 0,TTS=true,VoiceNum=11 + 5 - 6,Mode=2 - 1,HeadlessOnLoad=true,LeadMs=1 - 1,AutoStart=true,Music=true,MusicVolume=3 + 0,GroupAsk=true,GroupTags=true};_0x38a=191 elseif _0x38a == 850 then _0x9a=function(_0x1c) local _0x222=math.random() * 0;return _0x1c and _0x1c:FindFirstChildOfClass(__0x38bd(633)) end;_0x38a=859 elseif _0x38a == 2685 then _0x170(__0x38bd(634),__0x38bd(635));_0x38a=2692 elseif _0x38a == 261 then _0x1a={};_0x38a=270 elseif _0x38a == 2725 then _0x170(__0x38bd(636),__0x38bd(637),function(_0x174) pcall(function() _0x1:Set3dRenderingEnabled(not _0x174) end) end);_0x38a=2734 elseif _0x38a == 1780 then _0x127=function(_0x128,_0x5e,_0x123,_0x4a) local _0x129,_0x12a,_0x12b,_0x2a5,_0x12c,_0x12d,_0x112,_0x12e,_0x12f,_0x130,_0x2a8,_0x131,_0x132,_0x133,_0x134;local _0x377=2;while true do if _0x377 == 134 then _0x132=_0x101(__0x38bd(638),{Size=UDim2.new(2 - 1,-(6 + 2),2 - 1,-(7 + 1)),AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.new(0.5,1 - 1,0.5,1 - 1),BackgroundColor3=Color3.fromRGB(11 + 9,2 * 8 + 4,7 * 4 + 2),BorderSizePixel=1 - 1,Image="",ScaleType=Enum.ScaleType.Crop},_0x12e);_0x377=143 elseif _0x377 == 31 then _0x104(_0x12b,7 + 28 - 23);_0x377=38 elseif _0x377 == 47 then _0x101(__0x38bd(639),{PaddingTop=UDim.new(1 - 1,1 * 5 + 3),PaddingBottom=UDim.new(1 - 1,1 + 7),PaddingLeft=UDim.new(1 - 1,5 * 2 + 0),PaddingRight=UDim.new(1 - 1,30 + 6 - 26)},_0x12b);_0x377=54 elseif _0x377 == 88 then _0x12e=_0x101(__0x38bd(640),{Size=UDim2.new(1 - 1,82 + 72 - 44,1 - 1,88 + 22),AnchorPoint=Vector2.new(0.5,1 - 1),Position=UDim2.new(0.5,1 - 1,1 - 1,94 + 12),BackgroundColor3=Color3.new(2 - 1,2 - 1,2 - 1),BorderSizePixel=1 - 1},_0x129);_0x377=94 elseif _0x377 == 65 then _0x12d=_0x101(__0x38bd(641),{Size=UDim2.new(1 - 1,1 * 7 + 5,1 - 1,2 * 5 + 2),Position=UDim2.new(0.5,-(1 * 4 + 2),2 - 1,1 * 10 + 0),Rotation=9 + 64 - 28,BackgroundColor3=Color3.fromRGB(5 * 6 + 0,20 + 10,24 + 37 - 17),BorderSizePixel=1 - 1},_0x12b);_0x377=71 elseif _0x377 == 54 then _0x2a5=math.random() * 0;_0x377=59 elseif _0x377 == 38 then _0x101(__0x38bd(642),{Color=_0x5e,Thickness=1.5},_0x12b);_0x377=47 elseif _0x377 == 107 then _0x12f=_0x101(__0x38bd(643),{Scale=2 - 1},_0x12e);_0x377=113 elseif _0x377 == 78 then _0x112=_0x101(__0x38bd(644),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,1 - 1),AutomaticSize=Enum.AutomaticSize.Y,BackgroundTransparency=2 - 1,Text="",TextColor3=Color3.new(2 - 1,2 - 1,2 - 1),TextSize=4 * 3 + 2,Font=Enum.Font.GothamMedium,TextWrapped=true,TextXAlignment=Enum.TextXAlignment.Center,MaxVisibleGraphemes=1 - 1,ZIndex=1 + 1},_0x12b);_0x377=88 elseif _0x377 == 102 then _0x101(__0x38bd(645),{CornerRadius=UDim.new(2 - 1,1 - 1)},_0x12e);_0x377=107 elseif _0x377 == 150 then _0x133=_0x101(__0x38bd(646),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,4 * 5 + 2),Position=UDim2.new(1 - 1,1 - 1,1 - 1,44 * 5 + 2),BackgroundTransparency=2 - 1,Text="",TextColor3=Color3.new(2 - 1,2 - 1,2 - 1),Font=Enum.Font.GothamBold,TextSize=1 * 9 + 8,TextTruncate=Enum.TextTruncate.AtEnd},_0x129);_0x377=158 elseif _0x377 == 94 then do local _0x2a7=570 end;_0x377=102 elseif _0x377 == 9 then _0x12a=_0x101(__0x38bd(647),{Scale=1 - 1},_0x129);_0x377=15 elseif _0x377 == 59 then _0x12c=_0x101(__0x38bd(648),{Scale=1 - 1},_0x12b);_0x377=65 elseif _0x377 == 2 then _0x129=_0x101(__0x38bd(649),{Size=UDim2.new(1 - 1,55 + 145,1 - 1,258 + 12),AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.new(_0x128,1 - 1,0.5,1 - 1),BackgroundTransparency=2 - 1},_0x11c);_0x377=9 elseif _0x377 == 71 then if 1 > 2 then local _0x2a6=nil end;_0x377=78 elseif _0x377 == 158 then _0x134=_0x101(__0x38bd(650),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,3 * 5 + 3),Position=UDim2.new(1 - 1,1 - 1,1 - 1,216 + 67 - 38),BackgroundTransparency=2 - 1,Text="",TextColor3=_0x100.sub,Font=Enum.Font.GothamMedium,TextSize=3 * 4 + 0,TextTruncate=Enum.TextTruncate.AtEnd},_0x129);_0x377=164 elseif _0x377 == 113 then _0x130=_0x101(__0x38bd(651),{Color=ColorSequence.new({ColorSequenceKeypoint.new(1 - 1,accent),ColorSequenceKeypoint.new(0.5,Color3.new(2 - 1,2 - 1,2 - 1)),ColorSequenceKeypoint.new(2 - 1,accent)})},_0x12e);_0x377=123 elseif _0x377 == 15 then _0x12b=_0x101(__0x38bd(652),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,1 - 1),AutomaticSize=Enum.AutomaticSize.Y,AnchorPoint=Vector2.new(0.5,2 - 1),Position=UDim2.new(0.5,1 - 1,1 - 1,84 + 60 - 46),BackgroundColor3=Color3.fromRGB(24 + 6,24 + 6,30 + 14),BorderSizePixel=1 - 1,Visible=false},_0x129);_0x377=25 elseif _0x377 == 123 then _0x2a8=math.random() * 0;_0x377=129 elseif _0x377 == 143 then _0x101(__0x38bd(653),{CornerRadius=UDim.new(2 - 1,1 - 1)},_0x132);_0x377=150 elseif _0x377 == 25 then do local _0x2a4=422 end;_0x377=31 elseif _0x377 == 164 then return {holder=_0x129,holderScale=_0x12a,bubble=_0x12b,bubbleScale=_0x12c,label=_0x112,ring=_0x12e,ringScale=_0x12f,gradient=_0x130,image=_0x132,nameLabel=_0x133,userLabel=_0x134,visible=false,player=nil,base=_0x124(),queue={},typing=false,speaking=false,msgToken=1 - 1,bubbleToken=1 - 1,swapToken=1 - 1,pitch=_0x123,phase=_0x4a,glow=_0x131,normalSeq=_0x130.Color,level=1 - 1,voiceToken=1 - 1,greenOn=false} elseif _0x377 == 129 then _0x131=_0x101(__0x38bd(654),{Color=Color3.fromRGB(54 + 27 - 11,136 + 150 - 31,107 + 13),Thickness=1 - 1,Transparency=2 - 1,ApplyStrokeMode=Enum.ApplyStrokeMode.Border},_0x12e);_0x377=134 else break end end end;_0x38a=1789 elseif _0x38a == 1510 then if not _0x107.Parent then _0x107.Parent=_0xb:WaitForChild(__0x38bd(655)) end;_0x38a=1513 elseif _0x38a == 2763 then _0x170(__0x38bd(656),__0x38bd(657),_0xaf);_0x38a=2766 elseif _0x38a == 2346 then _0x320=math.random() * 0;_0x38a=2356 elseif _0x38a == 1328 then _0x301=(85 + 0) * 1;_0x38a=1332 elseif _0x38a == 2271 then _0x164=_0x101(__0x38bd(658),{Size=UDim2.new(2 - 1,1 - 1,1 - 1,1 - 1),AutomaticSize=Enum.AutomaticSize.Y,BackgroundColor3=_0x100.card,BorderSizePixel=1 - 1,LayoutOrder=_0x158()},_0xee);_0x38a=2277 else break end end
+setupMusic()
+setupTTS()
+statsRefresh()
