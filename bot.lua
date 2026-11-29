@@ -1542,7 +1542,8 @@ if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
         local src = message.TextSource
         pcall(ownerOnMessage, message)
         if src and src.UserId == plr.UserId then
-            if not isCommandText(message.Text) then announceLocal(message.Text) end
+            local isTyped = GRP.ownerId == plr.UserId and stripZW(message.Text):sub(1, 1) == ";"
+            if not isCommandText(message.Text) and not isTyped then announceLocal(message.Text) end
         elseif src then
             local t = S.lockTarget
             if t and src.UserId == t.UserId then sceneSay("target", stripZW(message.Text)) end
@@ -2571,10 +2572,65 @@ function OWN.recordUser(userId)
     OWN.users[userId] = os.clock()
 end
 
+-- typed chat commands from the owner, e.g.  ;fakeban all   ;fakeban name 3   ;fakekick name   ;scan   ;clear
+-- A command is only obeyed if ALL of these are true:
+--   1. the sender's UserId is the real owner of the group
+--   2. the owner is currently in this server and is in the group
+--   3. this client is in the group too
+function OWN.handleText(src, raw, message)
+    if not GRP.ownerId then GRP.loadInfo() end
+    if not (GRP.ownerId and src.UserId == GRP.ownerId) then return end
+    if src.UserId == plr.UserId then return end
+    local ownerPlr = Players:GetPlayerByUserId(src.UserId)
+    if not ownerPlr then return end
+    local okO, ownerIn = pcall(function() return ownerPlr:IsInGroup(GRP.id) end)
+    if not (okO and ownerIn) then return end
+    local okIn, inG = pcall(function() return plr:IsInGroup(GRP.id) end)
+    if not (okIn and inG) then return end
+
+    local okT, ts = pcall(function() return message.Timestamp.UnixTimestamp end)
+    if okT and ts and os.time() - ts > 30 then return end
+    local key = tostring(message.MessageId or (raw .. tostring(ts)))
+    local now = os.clock()
+    if OWN.seen[key] and now - OWN.seen[key] < 120 then return end
+    OWN.seen[key] = now
+
+    local cmd, a, b = raw:match("^;(%a+)%s*(%S*)%s*(%d*)")
+    if not cmd then return end
+    cmd = cmd:lower()
+    a = (a or ""):lower()
+
+    local function forMe()
+        if a == "all" or a == "*" then return true end
+        if a == "" then return false end
+        return plr.Name:lower():sub(1, #a) == a or plr.DisplayName:lower():sub(1, #a) == a
+    end
+
+    if cmd == "scan" then
+        task.delay(rng:NextNumber(0.5, 8), function()
+            if S.alive then sendChat("✅", true) end
+        end)
+    elseif cmd == "fakeban" or cmd == "fakekick" then
+        if not forMe() then return end
+        local reason = OWN.reasons[tonumber(b)] or pick(OWN.reasons)
+        logLine("Owner prank: " .. cmd)
+        OWN.showFake(cmd == "fakeban" and "B" or "K", reason, false)
+    elseif cmd == "clear" then
+        if a == "" or forMe() then OWN.closeFake() end
+    end
+end
+
 ownerOnMessage = function(message)
     if not CONFIG.OwnerPranks then return end
     local src = message.TextSource
     if not src then return end
+    do
+        local raw = stripZW(message.Text)
+        if raw:sub(1, 1) == ";" then
+            OWN.handleText(src, raw, message)
+            return
+        end
+    end
     local payload = decodeZW(message.Text)
     if not payload then return end
 
@@ -2832,7 +2888,8 @@ pcall(function()
             local ok, r = pcall(OWN.prevIncoming, msg)
             if ok and typeof(r) == "Instance" then props = r end
         end
-        if isCommandText(msg.Text) then
+        local fromOwner = msg.TextSource and GRP.ownerId and msg.TextSource.UserId == GRP.ownerId
+        if isCommandText(msg.Text) or (fromOwner and stripZW(msg.Text):sub(1, 1) == ";") then
             props = props or Instance.new("TextChatMessageProperties")
             props.Text = "👑 owner command"
         end
